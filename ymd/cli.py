@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 from yandex_music import Album, Client, Playlist, Track
 
 from ymd import core
-from ymd.core import DownloadConfig
+from ymd.core import DownloadConfig, RetryConfig
 
 DEFAULT_DELAY = 0
 
@@ -81,9 +81,11 @@ def main() -> int:
 
     client = core.init_client(
         token=args.token,
-        timeout=args.timeout,
-        max_try_count=args.tries,
-        retry_delay=args.retry_delay,
+        retry_config=RetryConfig(
+            timeout=args.timeout,
+            max_try_count=args.tries,
+            retry_delay=args.retry_delay,
+        ),
     )
 
     album_tracks_gen = create_album_tracks_gen(client)
@@ -133,7 +135,7 @@ def main() -> int:
     download_tracks(
         tracks=result_tracks,
         total_track_count=total_track_count,
-        config=download_config,
+        download_config=download_config,
     )
 
     return 0
@@ -205,7 +207,7 @@ def create_artist_album_filter(artist_id: str, *, only_music: bool, stick_to_art
 def download_tracks(
     tracks: Iterable[Track],
     total_track_count: int | None,
-    config: DownloadConfig,
+    download_config: DownloadConfig,
 ) -> None:
     track_counter = 0
     progress_status = ""
@@ -221,31 +223,28 @@ def download_tracks(
             )
             continue
 
-        save_path = config.download_dir / core.prepare_base_path(config.path_pattern, track, config.unsafe_path)
-        if config.skip_existing and any(Path(str(save_path) + s).is_file() for s in core.AUDIO_FILE_SUFFIXES):
+        save_path = download_config.download_dir / core.prepare_base_path(
+            path_pattern=download_config.path_pattern,
+            track=track,
+            unsafe_path=download_config.unsafe_path,
+        )
+        if download_config.skip_existing and any(Path(str(save_path) + s).is_file() for s in core.AUDIO_FILE_SUFFIXES):
             continue
 
         save_dir = save_path.parent
         if not save_dir.is_dir():
             save_dir.mkdir(parents=True)
 
-        downloadable = core.to_downloadable_track(track, config.quality, save_path)
+        downloadable = core.to_downloadable_track(track, download_config.quality, save_path)
         bitrate = downloadable.download_info.bitrate
         format_info = "[" + downloadable.download_info.file_format.codec.name
         if bitrate > 0:
             format_info += f" {bitrate}kbps"
         format_info += "]"
         print(f"{progress_status}{format_info} Загружается {downloadable.path}")
-        core.download_track(
-            track_info=downloadable,
-            lyrics_format=config.lyrics_format,
-            embed_cover=config.embed_cover,
-            cover_resolution=config.cover_resolution,
-            covers_cache=config.covers_cache,
-            compatibility_level=config.compatibility_level,
-        )
-        if config.delay > 0:
-            time.sleep(config.delay)
+        core.download_track(track_info=downloadable, download_config=download_config)
+        if download_config.delay > 0:
+            time.sleep(download_config.delay)
 
 
 def validate_url_and_set_element_id(args: argparse.Namespace) -> bool:

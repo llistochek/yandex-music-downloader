@@ -40,3 +40,4 @@ ignore = [
     "T201",  # Allow print's
 ]
 pycodestyle.max-line-length = 120
+pylint.max-args = 7
