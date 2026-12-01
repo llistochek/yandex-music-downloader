@@ -1,22 +1,19 @@
-[build-system]
-requires = [
-    "setuptools",
-    "setuptools-git"
-]
-build-backend = "setuptools.build_meta"
-
 [project]
 name = "yandex-music-downloader"
 version = "3.5.6"
 description = "Загрузчик музыки с сервиса Яндекс.Музыка"
-requires-python = ">=3.9"
 readme = "README.md"
+requires-python = ">=3.14"
 dependencies = [
-    "yandex-music>=3.0.0",
-    "mutagen>=1.47.0",
     "StrEnum",
-    "pycryptodome"
+    "mutagen>=1.47.0",
+    "pycryptodome",
+    "yandex-music>=3.0.0",
 ]
 
 [project.scripts]
 yandex-music-downloader = "ymd.cli:main"
+
+[build-system]
+requires = ["setuptools", "setuptools-git"]
+build-backend = "setuptools.build_meta"
