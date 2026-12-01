@@ -1,5 +1,7 @@
 def remove_characters_to_satisfy_byte_length(
-    text: str, encoding: str, target_length: int
+    text: str,
+    encoding: str,
+    target_length: int,
 ) -> str:
     total_byte_length = len(text.encode(encoding))
     last_index = len(text)

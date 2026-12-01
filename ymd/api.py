@@ -1,7 +1,7 @@
 import base64
 import hashlib
 import hmac
-import random
+import secrets
 import time
 import typing
 from dataclasses import dataclass
@@ -58,8 +58,12 @@ class CustomDownloadInfo:
 
 
 def get_download_info(track: Track, quality: ApiTrackQuality) -> CustomDownloadInfo:
-    client = track.client
-    assert client
+    client = typing.cast("Client | None", track.client)
+
+    if client is None:
+        msg = "No client in track"
+        raise RuntimeError(msg)
+
     timestamp = int(time.time())
     params = {
         "ts": timestamp,
@@ -77,25 +81,27 @@ def get_download_info(track: Track, quality: ApiTrackQuality) -> CustomDownloadI
     params["sign"] = sign
 
     resp = client.request.get(
-        "https://api.music.yandex.net/get-file-info", params=params
+        "https://api.music.yandex.net/get-file-info",
+        params=params,
     )
-    resp = typing.cast(dict, resp)
-    e = resp["downloadInfo"]
-    raw_codec = e["codec"]
+    resp = typing.cast("dict", resp)
+    download_info = resp["downloadInfo"]
+    raw_codec = download_info["codec"]
     file_format = FILE_FORMAT_MAPPING.get(raw_codec)
     if file_format is None:
-        raise ValueError(f"Unknown codec: {raw_codec}")
+        msg = f"Unknown codec: {raw_codec}"
+        raise ValueError(msg)
     return CustomDownloadInfo(
-        quality=e["quality"],
+        quality=download_info["quality"],
         file_format=file_format,
-        urls=e["urls"],
-        bitrate=e["bitrate"],
-        decryption_key=e.get("key"),
+        urls=download_info["urls"],
+        bitrate=download_info["bitrate"],
+        decryption_key=download_info.get("key"),
     )
 
 
 def download_track(client: Client, download_info: CustomDownloadInfo) -> bytes:
-    data = client.request.retrieve(random.choice(download_info.urls))
+    data = client.request.retrieve(secrets.choice(download_info.urls))
     if decryption_key := download_info.decryption_key:
         data = decrypt_data(data, decryption_key)
     return data
