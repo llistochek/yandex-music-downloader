@@ -8,7 +8,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import IntEnum, auto
 from pathlib import Path
-from typing import Optional, Union
 
 import mutagen
 from mutagen.flac import FLAC, Picture
@@ -57,9 +56,7 @@ MAX_COMPATIBILITY_LEVEL = 1
 
 AUDIO_FILE_SUFFIXES = {".mp3", ".flac", ".m4a"}
 TEMPORARY_FILE_NAME_TEMPLATE = ".yandex-music-downloader.{}.tmp"
-MAX_FILE_NAME_BYTE_LENGTH_WITHOUT_SUFFIX = 255 - max(
-    len(suffix) for suffix in AUDIO_FILE_SUFFIXES
-)
+MAX_FILE_NAME_BYTE_LENGTH_WITHOUT_SUFFIX = 255 - max(len(suffix) for suffix in AUDIO_FILE_SUFFIXES)
 
 
 class CoreTrackQuality(IntEnum):
@@ -74,7 +71,7 @@ class LyricsFormat(LowercaseStrEnum):
     LRC = auto()
 
 
-CONTAINER_MUTAGEN_MAPPING: dict[Container, type[mutagen.FileType]] = {  # type: ignore
+CONTAINER_MUTAGEN_MAPPING: dict[Container, type[mutagen.FileType]] = {
     Container.MP3: MP3,
     Container.FLAC: FLAC,
     Container.MP4: MP4,
@@ -94,8 +91,26 @@ class AlbumCover:
     mime_type: MimeType
 
 
+@dataclass(slots=True)
+class DownloadConfig:
+    quality: CoreTrackQuality
+    lyrics_format: LyricsFormat
+    embed_cover: bool
+    cover_resolution: int
+    covers_cache: dict[int, AlbumCover] | None
+    compatibility_level: int
+    download_dir: Path
+    path_pattern: Path
+    unsafe_path: bool
+    skip_existing: bool
+    delay: int
+
+
 def init_client(
-    token: str, timeout: int, max_try_count: int, retry_delay: int
+    token: str,
+    timeout: int,
+    max_try_count: int,
+    retry_delay: int,
 ) -> Client:
     assert timeout > 0
     assert max_try_count >= 0
@@ -132,7 +147,9 @@ def full_title(obj: YandexMusicModel) -> str:
 
 
 def prepare_base_path(
-    path_pattern: Path, track: Track, unsafe_path: bool = False
+    path_pattern: Path,
+    track: Track,
+    unsafe_path: bool = False,
 ) -> Path:
     path_str = str(path_pattern)
     album = None
@@ -147,14 +164,12 @@ def prepare_base_path(
     if artists := track.artists:
         track_artist = artists[0]
     is_multi_disc = False
-    if album and getattr(album, "volumes", None) and len(album.volumes) > 1:
-        is_multi_disc = True
-    elif track_position and track_position.volume and track_position.volume > 1:
+    if (album and getattr(album, "volumes", None) and len(album.volumes) > 1) or (
+        track_position and track_position.volume and track_position.volume > 1
+    ):
         is_multi_disc = True
 
-    has_disc_placeholder = (
-        "#disc-number" in path_str or "#disc-number-padded" in path_str
-    )
+    has_disc_placeholder = "#disc-number" in path_str or "#disc-number-padded" in path_str
 
     disc_number_val = None
     disc_number_padded_val = None
@@ -163,11 +178,7 @@ def prepare_base_path(
 
     if track_position and track_position.volume is not None:
         disc_number_val = str(track_position.volume)
-        disc_count = (
-            len(album.volumes)
-            if album and getattr(album, "volumes", None)
-            else track_position.volume
-        )
+        disc_count = len(album.volumes) if album and getattr(album, "volumes", None) else track_position.volume
         disc_pad_len = max(2, len(str(disc_count)))
         disc_number_padded_val = str(track_position.volume).zfill(disc_pad_len)
 
@@ -188,7 +199,7 @@ def prepare_base_path(
             number_val = index_str
             number_padded_val = padded_index_str
 
-    repl_dict: dict[str, Union[str, int, None]] = {
+    repl_dict: dict[str, str | int | None] = {
         "#number-padded": number_padded_val,
         "#number": number_val,
         "#disc-number-padded": disc_number_padded_val,
@@ -214,7 +225,9 @@ def prepare_base_path(
 
     trimmed_parts = [
         text_utils.remove_characters_to_satisfy_byte_length(
-            part, sys.getfilesystemencoding(), MAX_FILE_NAME_BYTE_LENGTH_WITHOUT_SUFFIX
+            part,
+            sys.getfilesystemencoding(),
+            MAX_FILE_NAME_BYTE_LENGTH_WITHOUT_SUFFIX,
         )
         for part in path.parts
     ]
@@ -225,8 +238,8 @@ def set_tags(
     path: Path,
     track: Track,
     container: Container,
-    lyrics: Optional[str],
-    album_cover: Optional[AlbumCover],
+    lyrics: str | None,
+    album_cover: AlbumCover | None,
     compatibility_level: int,
 ) -> None:
     file_type = CONTAINER_MUTAGEN_MAPPING.get(container)
@@ -248,10 +261,10 @@ def set_tags(
         track_number = position.index
         disc_number = position.volume
     iso8601_release_date = None
-    release_year: Optional[str] = None
+    release_year: str | None = None
     if album.release_date is not None:
         iso8601_release_date = dt.datetime.fromisoformat(album.release_date).astimezone(
-            dt.timezone.utc
+            dt.UTC,
         )
         release_year = str(iso8601_release_date.year)
         iso8601_release_date = iso8601_release_date.strftime("%Y-%m-%d %H:%M:%S")
@@ -357,24 +370,22 @@ def download_track(
     cover_resolution: int = DEFAULT_COVER_RESOLUTION,
     lyrics_format: LyricsFormat = LyricsFormat.NONE,
     embed_cover: bool = False,
-    covers_cache: Optional[dict[int, AlbumCover]] = None,
+    covers_cache: dict[int, AlbumCover] | None = None,
     compatibility_level: int = 1,
 ):
     if embed_cover and covers_cache is None:
         raise RuntimeError("covers_cache isn't provided")
-    covers_cache = typing.cast(dict[int, AlbumCover], covers_cache)
+    covers_cache = typing.cast("dict[int, AlbumCover]", covers_cache)
     target_path = track_info.path
     track = track_info.track
-    client = typing.cast(Client, track.client)
+    client = typing.cast("Client", track.client)
     assert client
 
     text_lyrics = None
     if lyrics_format != LyricsFormat.NONE and (lyrics_info := track.lyrics_info):
         if lyrics_format == LyricsFormat.LRC and lyrics_info.has_available_sync_lyrics:
             lrc_path = target_path.with_suffix(".lrc")
-            if not lrc_path.is_file() and (
-                track_lyrics := track.get_lyrics(format_="LRC")
-            ):
+            if not lrc_path.is_file() and (track_lyrics := track.get_lyrics(format_="LRC")):
                 lyrics = track_lyrics.fetch_lyrics()
                 write_via_temporary_file(lyrics.encode("utf-8"), lrc_path)
         elif lyrics_info.has_available_text_lyrics:
@@ -396,9 +407,8 @@ def download_track(
             album = track.albums[0] if track.albums else Album()
             if album.id and (cached_cover := covers_cache.get(album.id)):
                 cover = cached_cover
-            else:
-                if album.id:
-                    cover = covers_cache[album.id] = album_cover
+            elif album.id:
+                cover = covers_cache[album.id] = album_cover
         else:
             mime_suffix_dict = {MimeType.JPEG: ".jpg", MimeType.PNG: ".png"}
             file_suffix = mime_suffix_dict.get(album_cover.mime_type)
@@ -426,7 +436,9 @@ def download_track(
 
 
 def to_downloadable_track(
-    track: Track, quality: CoreTrackQuality, base_path: Path
+    track: Track,
+    quality: CoreTrackQuality,
+    base_path: Path,
 ) -> DownloadableTrack:
     api_quality = ApiTrackQuality.NORMAL
     if quality == CoreTrackQuality.LOW:
@@ -459,12 +471,10 @@ def to_downloadable_track(
 def write_via_temporary_file(
     data: bytes,
     target_path: Path,
-    temporary_file_hook: Optional[Callable[[Path], None]] = None,
+    temporary_file_hook: Callable[[Path], None] | None = None,
 ) -> Path:
     target_name = hashlib.sha256(target_path.name.encode()).hexdigest()
-    temporary_file = target_path.parent / (
-        TEMPORARY_FILE_NAME_TEMPLATE.format(target_name)
-    )
+    temporary_file = target_path.parent / (TEMPORARY_FILE_NAME_TEMPLATE.format(target_name))
     try:
         temporary_file.write_bytes(data)
         if temporary_file_hook is not None:

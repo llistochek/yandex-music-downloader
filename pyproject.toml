@@ -17,3 +17,26 @@ yandex-music-downloader = "ymd.cli:main"
 [build-system]
 requires = ["setuptools", "setuptools-git"]
 build-backend = "setuptools.build_meta"
+
+[dependency-groups]
+dev = [
+    "ruff>=0.17.6",
+    "ty>=0.0.115",
+]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+    "RUF001",  # Allow ambiguous unicode characters strings
+    "RUF002",  # Allow ambiguous unicode characters docstrings
+    "D",  # Disable required docstirngs
+    "CPY",  # Disable required copyright notice
+    "TC001",  # Disable required type-checking block
+    "TC002",  # Disable required type-checking block
+    "TC003",  # Disable required type-checking block
+    "T201",  # Allow print's
+]
+pycodestyle.max-line-length = 120
