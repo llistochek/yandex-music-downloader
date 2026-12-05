@@ -4,6 +4,7 @@ import re
 import sys
 import time
 import typing
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import IntEnum, auto
@@ -24,10 +25,13 @@ from mutagen.id3._frames import (
     TRCK,
     USLT,
     WOAF,
+    TCOM,
+    TEXT,
 )
 from mutagen.id3._specs import ID3TimeStamp, PictureType
 from mutagen.mp3 import MP3
 from mutagen.mp4 import MP4, MP4Cover
+from mutagen.mp4 import MP4FreeForm
 from strenum import LowercaseStrEnum
 from yandex_music import (
     Album,
@@ -220,6 +224,56 @@ def prepare_base_path(
     ]
     return Path(*trimmed_parts)
 
+def fetch_track_credits(
+    client: Client,
+    track_id: Union[int, str],
+) -> dict[str, str]:
+    result: dict[str, str] = {}
+
+    role_mapping = {
+        "автор музыки": "composer",
+        "автор текста": "lyricist",
+        "composer": "composer",
+        "lyricist": "lyricist",
+    }
+
+    try:
+        response = client.tracks_credits(track_id)
+
+        if not response or not response.credits:
+            return result
+
+        for credit in response.credits:
+            if not credit.title or not credit.value:
+                continue
+
+            role = role_mapping.get(
+                credit.title.strip().casefold()
+            )
+
+            if role is None:
+                continue
+
+            value = credit.value.strip()
+
+            if not value:
+                continue
+
+            if role in result:
+                if result[role] != value:
+                    result[role] += ", " + value
+            else:
+                result[role] = value
+
+    except Exception as error:
+        logging.getLogger("yandex-music-downloader").error(
+            "Не удалось получить авторов трека %s: %s",
+            track_id,
+            error,
+        )
+        return {}
+
+    return result
 
 def set_tags(
     path: Path,
@@ -228,6 +282,7 @@ def set_tags(
     lyrics: Optional[str],
     album_cover: Optional[AlbumCover],
     compatibility_level: int,
+    credits: Optional[dict[str, str]] = None,
 ) -> None:
     file_type = CONTAINER_MUTAGEN_MAPPING.get(container)
     if file_type is None:
@@ -349,7 +404,43 @@ def set_tags(
     else:
         raise RuntimeError("Unknown file format")
 
+
+    # Optional composition credits
+    if credits:
+        composer = credits.get("composer")
+        lyricist = credits.get("lyricist")
+
+        if isinstance(tag, MP3):
+            if composer:
+                tag["TCOM"] = TCOM(
+                    encoding=3,
+                    text=composer,
+                )
+
+            if lyricist:
+                tag["TEXT"] = TEXT(
+                    encoding=3,
+                    text=lyricist,
+                )
+
+        elif isinstance(tag, MP4):
+            if composer:
+                tag["\xa9wrt"] = composer
+
+            if lyricist:
+                tag["----:com.apple.iTunes:LYRICIST"] = [
+                    MP4FreeForm(lyricist.encode("utf-8"))
+                ]
+
+        elif isinstance(tag, FLAC):
+            if composer:
+                tag["composer"] = composer
+
+            if lyricist:
+                tag["lyricist"] = lyricist
+
     tag.save()
+
 
 
 def download_track(
@@ -359,6 +450,7 @@ def download_track(
     embed_cover: bool = False,
     covers_cache: Optional[dict[int, AlbumCover]] = None,
     compatibility_level: int = 1,
+    add_credits: bool = False,
 ):
     if embed_cover and covers_cache is None:
         raise RuntimeError("covers_cache isn't provided")
@@ -411,6 +503,11 @@ def download_track(
     download_info = track_info.download_info
     track_data = api.download_track(client, download_info)
 
+    credits = None
+
+    if add_credits:
+        credits = fetch_track_credits(client, track.id)
+
     write_via_temporary_file(
         track_data,
         target_path,
@@ -421,9 +518,9 @@ def download_track(
             text_lyrics,
             cover,
             compatibility_level,
+            credits=credits,
         ),
     )
-
 
 def to_downloadable_track(
     track: Track, quality: CoreTrackQuality, base_path: Path
