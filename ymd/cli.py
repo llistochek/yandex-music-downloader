@@ -93,6 +93,11 @@ def main():
         "--add-lyrics", action="store_true", help=argparse.SUPPRESS
     )
     common_group.add_argument(
+        "--add-credits",
+        action="store_true",
+        help="Записывать авторов музыки и текста в теги аудиофайла",
+    )
+    common_group.add_argument(
         "--embed-cover", action="store_true", help="Встраивать обложку в аудиофайл"
     )
     common_group.add_argument(
@@ -361,6 +366,7 @@ def main():
             cover_resolution=args.cover_resolution,
             covers_cache=covers_cache,
             compatibility_level=args.compatibility_level,
+            add_credits=args.add_credits,
         )
         if args.delay > 0:
             time.sleep(args.delay)
