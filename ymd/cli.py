@@ -334,7 +334,7 @@ def main():
     track_counter = 0
     progress_status = ""
     covers_cache = {}
-    needs_credits = args.add_credits or any(
+    needs_path_credits = any(
         placeholder in str(args.path_pattern)
         for placeholder in ("#composer", "#writer", "#lyricist")
     )
@@ -347,7 +347,7 @@ def main():
             print(f"{progress_status}Трек {get_artists(track)} - {track.title} не доступен для скачивания")
             continue
 
-        credits = core.fetch_track_credits(client, track.id) if needs_credits else None
+        credits = core.fetch_track_credits(client, track.id) if needs_path_credits else None
         save_path = args.dir / core.prepare_base_path(
             args.path_pattern,
             track,
@@ -361,6 +361,11 @@ def main():
             ):
                 continue
 
+        # Fetch tag-only credits after skipping existing files.
+        # An empty dict is a completed request, not a reason to retry.
+        if args.add_credits and credits is None:
+            credits = core.fetch_track_credits(client, track.id)
+
         save_dir = save_path.parent
         if not save_dir.is_dir():
             save_dir.mkdir(parents=True)
@@ -373,15 +378,19 @@ def main():
             format_info += f" {bitrate}kbps"
         format_info += "]"
         print(f"{progress_status}{format_info} Загружается {downloadable.path}")
-        core.download_track(
-            track_info=downloadable,
-            lyrics_format=args.lyrics_format,
-            embed_cover=args.embed_cover,
-            cover_resolution=args.cover_resolution,
-            covers_cache=covers_cache,
-            compatibility_level=args.compatibility_level,
-            add_credits=args.add_credits,
-            **({"normalize_titles": True} if args.normalize_titles else {}),
-        )
+        try:
+            core.download_track(
+                track_info=downloadable,
+                lyrics_format=args.lyrics_format,
+                embed_cover=args.embed_cover,
+                cover_resolution=args.cover_resolution,
+                covers_cache=covers_cache,
+                compatibility_level=args.compatibility_level,
+                add_credits=args.add_credits,
+                **({"normalize_titles": True} if args.normalize_titles else {}),
+            )
+        except core.FileSaveError as error:
+            logger.error("%s", error)
+            return 1
         if args.delay > 0:
             time.sleep(args.delay)

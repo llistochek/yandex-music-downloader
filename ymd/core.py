@@ -1,5 +1,6 @@
 import datetime as dt
 import hashlib
+import os
 import re
 import sys
 import time
@@ -7,6 +8,7 @@ import typing
 import logging
 import unicodedata
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import IntEnum, auto
 from pathlib import Path
@@ -56,6 +58,10 @@ SAFE_PATH_CLEAR_RE = re.compile(r"([^\w\-\'() ]|^\s+|[.\s]+$)")
 
 DEFAULT_PATH_PATTERN = Path("#album-artist", "#album", "#number - #title")
 DEFAULT_COVER_RESOLUTION = 400
+
+# Optional credits must not inherit unlimited network retries.
+MAX_CREDIT_RETRIES = 2
+_fetching_credits = ContextVar("fetching_credits", default=False)
 
 MIN_COMPATIBILITY_LEVEL = 0
 MAX_COMPATIBILITY_LEVEL = 1
@@ -114,11 +120,14 @@ def init_client(
 
     def retry_wrapper(*args, **kwargs):
         try_count = 0
+        retry_limit = max_try_count
+        if _fetching_credits.get():
+            retry_limit = min(max_try_count or MAX_CREDIT_RETRIES, MAX_CREDIT_RETRIES)
         while True:
             try:
                 return original_wrapper(*args, **kwargs)
             except NetworkError as error:
-                if max_try_count == 0 or try_count < max_try_count:
+                if retry_limit == 0 or try_count < retry_limit:
                     try_count += 1
                     time.sleep(retry_delay)
                     continue
@@ -271,19 +280,43 @@ def prepare_base_path(
         names = [clear_re.sub("_", name.strip()) for name in value.split(",") if name.strip()]
         artist_replacements[placeholder + "-amp"] = " & ".join(names)
         artist_replacements[placeholder + "-semicolon"] = ";".join(names)
-    # Split the original template so metadata cannot introduce new tokens.
-    parts = re.split(r"(#(?:composer|writer|lyricist)(?:-amp|-semicolon)?|#track-artist-amp|#track-artist-semicolon)", path_str)
-    for index, part in enumerate(parts):
-        if index % 2:
-            parts[index] = (
-                artist_replacements[part] if part in artist_replacements
-                else clear_re.sub("_", credit_replacements[part])
-            )
-        else:
-            for placeholder, replacement in repl_dict.items():
-                part = part.replace(placeholder, clear_re.sub("_", str(replacement)))
-            parts[index] = part
-    path_str = "".join(parts)
+    # Prepare replacement values once. Match longer placeholders first so
+    # variants such as #track-artist-amp are not consumed by #track-artist.
+    replacements = {
+        key: clear_re.sub("_", str(value)) for key, value in repl_dict.items()
+    }
+    replacements.update({
+        key: clear_re.sub("_", value) for key, value in credit_replacements.items()
+    })
+    replacements.update(artist_replacements)
+    placeholder_re = re.compile("|".join(
+        re.escape(key) for key in sorted(replacements, key=len, reverse=True)
+    ))
+
+    # Render each original path component before Path can discard empty ones.
+    # Keep the fallback local to the path; never change the credits dictionary.
+    # Preserve drive-relative paths (for example C:folder on Windows).
+    drive_prefix = path_pattern.drive if not path_pattern.root else ""
+    rendered_components = []
+    for component in path_str[len(drive_prefix):].split(os.sep):
+        missing_credit = False
+
+        def replace_placeholder(match: re.Match) -> str:
+            nonlocal missing_credit
+            placeholder = match.group(0)
+            replacement = replacements[placeholder]
+            if not replacement.strip() and placeholder.startswith(
+                ("#composer", "#writer", "#lyricist")
+            ):
+                missing_credit = True
+            return replacement
+
+        # re.sub scans the original component, not the returned metadata.
+        rendered = placeholder_re.sub(replace_placeholder, component)
+        if missing_credit and rendered.strip() in ("", ".", ".."):
+            rendered = "Автор не заполнен"
+        rendered_components.append(rendered)
+    path_str = drive_prefix + os.sep.join(rendered_components)
     path = Path(path_str)
 
     # Windows limits filename components in UTF-16 code units, not UTF-8 bytes.
@@ -312,7 +345,11 @@ def fetch_track_credits(
     }
 
     try:
-        response = client.tracks_credits(track_id)
+        context_token = _fetching_credits.set(True)
+        try:
+            response = client.tracks_credits(track_id)
+        finally:
+            _fetching_credits.reset(context_token)
 
         if not response or not response.credits:
             return result
@@ -643,6 +680,10 @@ def to_downloadable_track(
     )
 
 
+class FileSaveError(OSError):
+    """A filesystem error while saving a downloaded file."""
+
+
 def write_via_temporary_file(
     data: bytes,
     target_path: Path,
@@ -656,8 +697,22 @@ def write_via_temporary_file(
         temporary_file.write_bytes(data)
         if temporary_file_hook is not None:
             temporary_file_hook(temporary_file)
-    except InterruptedError as e:
-        temporary_file.unlink()
-        raise e
-    temporary_file.rename(target_path)
+        # Unlike rename(), replace() also overwrites existing files on Windows.
+        temporary_file.replace(target_path)
+    except BaseException as error:
+        # Clean up on write, tagging, replacement or interruption failures.
+        # Do not let a cleanup error hide the original failure.
+        try:
+            temporary_file.unlink(missing_ok=True)
+        except OSError as cleanup_error:
+            logging.getLogger("yandex-music-downloader").error(
+                "Не удалось удалить временный файл %s: %s",
+                temporary_file,
+                cleanup_error,
+            )
+        if isinstance(error, OSError) and not isinstance(error, InterruptedError):
+            raise FileSaveError(
+                f"Не удалось сохранить файл {target_path}: {error}"
+            ) from error
+        raise
     return target_path

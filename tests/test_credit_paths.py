@@ -55,7 +55,7 @@ class TestCreditPaths(unittest.TestCase):
                 info = SimpleNamespace(bitrate=128, file_format=SimpleNamespace(codec=SimpleNamespace(name='MP3')))
                 with patch.object(sys, 'argv', argv), patch.object(core, 'init_client', return_value=client), patch.object(core, 'fetch_track_credits', return_value=response) as fetch, patch.object(core, 'to_downloadable_track', side_effect=lambda t,q,p: core.DownloadableTrack(info,p,t)) as convert, patch.object(core, 'download_track') as download:
                     cli.main()
-                    self.assertEqual(fetch.call_count, int(flag or '#writer' in pattern))
+                    self.assertEqual(fetch.call_count, int('#writer' in pattern or (flag and not skip)))
                     if skip:
                         download.assert_not_called()
                         convert.assert_not_called()
