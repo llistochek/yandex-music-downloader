@@ -5,6 +5,7 @@ import sys
 import time
 import typing
 import logging
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import IntEnum, auto
@@ -90,6 +91,7 @@ class DownloadableTrack:
     download_info: CustomDownloadInfo
     path: Path
     track: Track
+    credits: Optional[dict[str, str]] = None
 
 
 @dataclass
@@ -135,21 +137,57 @@ def full_title(obj: YandexMusicModel) -> str:
     return result
 
 
+
+def normalize_dashes(value: str) -> str:
+    """Use a short hyphen without surrounding whitespace in metadata."""
+    return re.sub(r"\s*[-‐‑‒–—―−]\s*", "-", value)
+
+
+def normalize_title(value: str) -> str:
+    """Normalize titles without discarding intentional Cyrillic casing."""
+    value = normalize_dashes(value)
+    if not any(char.isalpha() and "CYRILLIC" in unicodedata.name(char, "") for char in value):
+        return value.title()
+    if not any(char.islower() for char in value):
+        value = value.lower()
+    for index, char in enumerate(value):
+        if char.isalpha():
+            return value[:index] + char.upper() + value[index + 1:]
+    return value
+
+
+def normalized_full_title(obj: YandexMusicModel) -> str:
+    # Normalize title and version separately, before composing the full title.
+    result = obj["title"]
+    if result is None:
+        return ""
+    result = normalize_title(result)
+    if version := obj["version"]:
+        result += f" ({normalize_title(version)})"
+    return result
+
+
 def prepare_base_path(
-    path_pattern: Path, track: Track, unsafe_path: bool = False
+    path_pattern: Path, track: Track, unsafe_path: bool = False,
+    credits: Optional[dict[str, str]] = None,
+    normalize_titles: bool = False,
 ) -> Path:
     path_str = str(path_pattern)
     album = None
-    album_artist = None
+    album_artist_names = None
+    track_artist_names = None
+    amp_track_artists = []
     track_artist = None
     track_position = None
     if albums := track.albums:
         album = albums[0]
         track_position = album.track_position
         if artists := album.artists:
-            album_artist = artists[0]
+            album_artist_names = ", ".join(a.name for a in artists if a.name) or None
     if artists := track.artists:
         track_artist = artists[0]
+        amp_track_artists = [a.name for a in artists if a.name]
+        track_artist_names = ", ".join(amp_track_artists) or None
     is_multi_disc = False
     if album and getattr(album, "volumes", None) and len(album.volumes) > 1:
         is_multi_disc = True
@@ -197,28 +235,64 @@ def prepare_base_path(
         "#number": number_val,
         "#disc-number-padded": disc_number_padded_val,
         "#disc-number": disc_number_val,
-        "#album-artist": album_artist.name if album_artist else None,
-        "#track-artist": track_artist.name if track_artist else None,
+        "#album-artist": album_artist_names,
+        "#track-artist": track_artist_names,
         "#artist-id": track_artist.id if track_artist else None,
         "#album-id": album.id if album else None,
         "#track-id": track.id,
-        "#title": full_title(track),
-        "#album": full_title(album) if album else None,
+        "#title": normalized_full_title(track) if normalize_titles else full_title(track),
+        "#album": (normalized_full_title(album) if normalize_titles else full_title(album)) if album else None,
         "#year": album.year if album else None,
     }
-    for placeholder, replacement in repl_dict.items():
-        replacement = str(replacement)
-        if not unsafe_path:
-            clear_re = SAFE_PATH_CLEAR_RE
+    credits = credits or {}
+    credit_replacements = {
+        "#composer": credits.get("composer", ""),
+        "#writer": credits.get("composer", ""),
+        "#lyricist": credits.get("lyricist", ""),
+    }
+    if normalize_titles:
+        for key in ("#album-artist", "#track-artist"):
+            value = repl_dict[key]
+            if isinstance(value, str):
+                repl_dict[key] = normalize_dashes(value.title())
+        credit_replacements = {key: value.title() for key, value in credit_replacements.items()}
+    clear_re = UNSAFE_PATH_CLEAR_RE if unsafe_path else SAFE_PATH_CLEAR_RE
+    # Clean individual names before joining so the requested separator survives.
+    cleaned_track_artists = [
+        clear_re.sub("_", normalize_dashes(name.title()) if normalize_titles else name)
+        for name in amp_track_artists
+    ]
+    artist_replacements = {
+        "#track-artist-amp": " & ".join(cleaned_track_artists) or "None",
+        "#track-artist-semicolon": ";".join(cleaned_track_artists) or "None",
+    }
+    # Credits arrive as comma-separated strings, unlike the artist objects.
+    for placeholder, value in credit_replacements.items():
+        names = [clear_re.sub("_", name.strip()) for name in value.split(",") if name.strip()]
+        artist_replacements[placeholder + "-amp"] = " & ".join(names)
+        artist_replacements[placeholder + "-semicolon"] = ";".join(names)
+    # Split the original template so metadata cannot introduce new tokens.
+    parts = re.split(r"(#(?:composer|writer|lyricist)(?:-amp|-semicolon)?|#track-artist-amp|#track-artist-semicolon)", path_str)
+    for index, part in enumerate(parts):
+        if index % 2:
+            parts[index] = (
+                artist_replacements[part] if part in artist_replacements
+                else clear_re.sub("_", credit_replacements[part])
+            )
         else:
-            clear_re = UNSAFE_PATH_CLEAR_RE
-        replacement = clear_re.sub("_", replacement)
-        path_str = path_str.replace(placeholder, replacement)
+            for placeholder, replacement in repl_dict.items():
+                part = part.replace(placeholder, clear_re.sub("_", str(replacement)))
+            parts[index] = part
+    path_str = "".join(parts)
     path = Path(path_str)
 
+    # Windows limits filename components in UTF-16 code units, not UTF-8 bytes.
+    # UTF-16-LE has no BOM and uses two bytes per code unit.
+    filename_encoding = "utf-16-le" if sys.platform == "win32" else sys.getfilesystemencoding()
+    filename_byte_limit = MAX_FILE_NAME_BYTE_LENGTH_WITHOUT_SUFFIX * (2 if sys.platform == "win32" else 1)
     trimmed_parts = [
         text_utils.remove_characters_to_satisfy_byte_length(
-            part, sys.getfilesystemencoding(), MAX_FILE_NAME_BYTE_LENGTH_WITHOUT_SUFFIX
+            part, filename_encoding, filename_byte_limit
         )
         for part in path.parts
     ]
@@ -283,6 +357,7 @@ def set_tags(
     album_cover: Optional[AlbumCover],
     compatibility_level: int,
     credits: Optional[dict[str, str]] = None,
+    normalize_titles: bool = False,
 ) -> None:
     file_type = CONTAINER_MUTAGEN_MAPPING.get(container)
     if file_type is None:
@@ -297,6 +372,13 @@ def set_tags(
     genre = None
     if album.genre:
         genre = album.genre
+    if normalize_titles:
+        album_title = normalized_full_title(album)
+        track_title = normalized_full_title(track)
+        track_artists = [normalize_dashes(name.title()) for name in track_artists]
+        album_artists = [normalize_dashes(name.title()) for name in album_artists]
+        if genre:
+            genre = genre.title()
     track_number = None
     disc_number = None
     if position := album.track_position:
@@ -409,6 +491,9 @@ def set_tags(
     if credits:
         composer = credits.get("composer")
         lyricist = credits.get("lyricist")
+        if normalize_titles:
+            composer = composer.title() if composer else composer
+            lyricist = lyricist.title() if lyricist else lyricist
 
         if isinstance(tag, MP3):
             if composer:
@@ -451,6 +536,7 @@ def download_track(
     covers_cache: Optional[dict[int, AlbumCover]] = None,
     compatibility_level: int = 1,
     add_credits: bool = False,
+    normalize_titles: bool = False,
 ):
     if embed_cover and covers_cache is None:
         raise RuntimeError("covers_cache isn't provided")
@@ -506,7 +592,10 @@ def download_track(
     credits = None
 
     if add_credits:
-        credits = fetch_track_credits(client, track.id)
+        credits = track_info.credits
+        if credits is None:
+            # Keep direct callers of download_track() backward compatible.
+            credits = fetch_track_credits(client, track.id)
 
     write_via_temporary_file(
         track_data,
@@ -519,6 +608,7 @@ def download_track(
             cover,
             compatibility_level,
             credits=credits,
+            **({"normalize_titles": True} if normalize_titles else {}),
         ),
     )
 
