@@ -92,7 +92,7 @@ class AlbumCover:
     mime_type: MimeType
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, frozen=True)
 class DownloadConfig:
     quality: TrackQuality
     download_dir: Path
@@ -105,6 +105,7 @@ class DownloadConfig:
     embed_cover: bool = False
     cover_resolution: int = DEFAULT_COVER_RESOLUTION
     compatibility_level: int = 1
+    start_offset: int = 0
 
 
 @dataclass

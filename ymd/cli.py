@@ -5,7 +5,9 @@ import re
 import time
 from argparse import ArgumentTypeError
 from collections.abc import Callable, Generator, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Lock
 from urllib.parse import urlparse
 
 from yandex_music import Album, Client, Playlist, Track
@@ -20,7 +22,8 @@ ALBUM_RE = re.compile(r"album/(\d+)$")
 ARTIST_RE = re.compile(r"artist/(\d+)$")
 PLAYLIST_RE = re.compile(r"playlists/(.+)$")
 
-FETCH_PAGE_SIZE = 10
+FETCH_PAGE_SIZE = 32
+MAX_WORKERS = 4
 
 logger = logging.getLogger("yandex-music-downloader")
 
@@ -113,7 +116,7 @@ def main() -> int:
 
         total_track_count = playlist.track_count
 
-        result_tracks = playlist_tracks_gen(playlist, client)
+        result_tracks = playlist_tracks_gen(playlist, client, args.start_offset)
     else:
         msg = "Invalid ID argument"
         raise ValueError(msg)
@@ -130,6 +133,7 @@ def main() -> int:
         unsafe_path=args.unsafe_path,
         skip_existing=args.skip_existing,
         delay=args.delay,
+        start_offset=args.start_offset,
     )
 
     download_tracks(
@@ -204,47 +208,72 @@ def create_artist_album_filter(artist_id: str, *, only_music: bool, stick_to_art
     return album_filter
 
 
+track_counter: int = 0
+
+
 def download_tracks(
     tracks: Iterable[Track],
     total_track_count: int | None,
     download_config: DownloadConfig,
 ) -> None:
-    track_counter = 0
-    progress_status = ""
+    global track_counter  # noqa: PLW0603
+    track_counter = download_config.start_offset
 
-    for track in tracks:
+    lock = Lock()
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        pool.map(
+            lambda track: _process_track(
+                track=track,
+                total_track_count=total_track_count,
+                lock=lock,
+                download_config=download_config,
+            ),
+            tracks,
+        )
+
+
+def _process_track(
+    track: Track,
+    total_track_count: int | None,
+    lock: Lock,
+    download_config: DownloadConfig,
+) -> None:
+    global track_counter  # noqa: PLW0603
+    with lock:
         if total_track_count:
             track_counter += 1
             progress_status = f"[{track_counter}/{total_track_count}] "
 
         if not track.available:
             print(
-                f"{progress_status}Трек {get_artists(track)} - {track.title} не доступен для скачивания",
+                f'{progress_status}Трек "{get_artists(track)}" - "{track.title}" не доступен для скачивания',
             )
-            continue
+            return
 
-        save_path = download_config.download_dir / core.prepare_base_path(
-            path_pattern=download_config.path_pattern,
-            track=track,
-            unsafe_path=download_config.unsafe_path,
-        )
-        if download_config.skip_existing and any(Path(str(save_path) + s).is_file() for s in core.AUDIO_FILE_SUFFIXES):
-            continue
+    save_path = download_config.download_dir / core.prepare_base_path(
+        path_pattern=download_config.path_pattern,
+        track=track,
+        unsafe_path=download_config.unsafe_path,
+    )
+    if download_config.skip_existing and any(Path(str(save_path) + s).is_file() for s in core.AUDIO_FILE_SUFFIXES):
+        print(f'{progress_status}Трек "{get_artists(track)}" - "{track.title}" уже скачан')
+        return
 
-        save_dir = save_path.parent
-        if not save_dir.is_dir():
-            save_dir.mkdir(parents=True)
+    save_dir = save_path.parent
+    if not save_dir.is_dir():
+        save_dir.mkdir(parents=True)
 
-        downloadable = core.to_downloadable_track(track, download_config.quality, save_path)
-        bitrate = downloadable.download_info.bitrate
-        format_info = "[" + downloadable.download_info.file_format.codec.name
-        if bitrate > 0:
-            format_info += f" {bitrate}kbps"
-        format_info += "]"
+    downloadable = core.to_downloadable_track(track, download_config.quality, save_path)
+    bitrate = downloadable.download_info.bitrate
+    format_info = "[" + downloadable.download_info.file_format.codec.name
+    if bitrate > 0:
+        format_info += f" {bitrate}kbps"
+    format_info += "]"
+    with lock:
         print(f"{progress_status}{format_info} Загружается {downloadable.path}")
-        core.download_track(track_info=downloadable, download_config=download_config)
-        if download_config.delay > 0:
-            time.sleep(download_config.delay)
+    core.download_track(track_info=downloadable, download_config=download_config)
+    if download_config.delay > 0:
+        time.sleep(download_config.delay)
 
 
 def validate_url_and_set_element_id(args: argparse.Namespace) -> bool:
@@ -301,9 +330,9 @@ def create_album_tracks_gen(
     return album_tracks_gen
 
 
-def playlist_tracks_gen(playlist: Playlist, client: Client) -> Generator[Track]:
+def playlist_tracks_gen(playlist: Playlist, client: Client, start_offset: int = 0) -> Generator[Track]:
     tracks = playlist.fetch_tracks()
-    for i in range(0, len(tracks), FETCH_PAGE_SIZE):
+    for i in range(start_offset, len(tracks), FETCH_PAGE_SIZE):
         yield from client.tracks(
             [track.id for track in tracks[i : i + FETCH_PAGE_SIZE]],
         )
@@ -419,6 +448,13 @@ def create_argparser() -> argparse.ArgumentParser:
         help=show_default("Задержка между повторными запросами при сетевых ошибках"),
     )
     common_group.add_argument("--debug", action="store_true", help=argparse.SUPPRESS)
+    common_group.add_argument(
+        "--start-offset",
+        metavar="<№ трека>",
+        default=0,
+        type=checked_int_arg(0),
+        help=show_default("С какого трека начать скачивание (полезно для больших плейлистов)"),
+    )
 
     id_group_meta = parser.add_argument_group("ID")
     id_group = id_group_meta.add_mutually_exclusive_group(required=True)

@@ -10,6 +10,7 @@ from enum import Enum, auto
 from Crypto.Cipher import AES
 from strenum import StrEnum
 from yandex_music import Client, Track
+from yandex_music.exceptions import NetworkError, UnauthorizedError
 from yandex_music.utils.sign_request import DEFAULT_SIGN_KEY
 
 
@@ -80,10 +81,14 @@ def get_download_info(track: Track, quality: ApiTrackQuality) -> CustomDownloadI
     sign = base64.b64encode(hmac_sign.digest()).decode()[:-1]
     params["sign"] = sign
 
-    resp = client.request.get(
-        "https://api.music.yandex.net/get-file-info",
-        params=params,
-    )
+    try:
+        resp = client.request.get(
+            "https://api.music.yandex.net/get-file-info",
+            params=params,
+        )
+    except NetworkError, UnauthorizedError:
+        print(f'Cant download: "{get_artists(track)}" - "{track.title}"')
+        raise
     resp = typing.cast("dict", resp)
     download_info = resp["downloadInfo"]
     raw_codec = download_info["codec"]
@@ -115,3 +120,7 @@ def decrypt_data(data: bytes, key: str) -> bytes:
     )
 
     return aes.decrypt(data)
+
+
+def get_artists(track: Track) -> str:
+    return ", ".join(artist["name"] for artist in track.artists)
