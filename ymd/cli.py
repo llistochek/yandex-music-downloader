@@ -93,6 +93,16 @@ def main():
         "--add-lyrics", action="store_true", help=argparse.SUPPRESS
     )
     common_group.add_argument(
+        "--normalize-titles",
+        action="store_true",
+        help="Нормализовать названия треков, версии, альбомы и имена исполнителей и авторов (имена файлов и теги; сохраняется осмысленный регистр кириллических названий; тире в названиях и именах исполнителей заменяются дефисом без пробелов)",
+    )
+    common_group.add_argument(
+        "--add-credits",
+        action="store_true",
+        help="Записывать авторов музыки и текста в теги аудиофайла",
+    )
+    common_group.add_argument(
         "--embed-cover", action="store_true", help="Встраивать обложку в аудиофайл"
     )
     common_group.add_argument(
@@ -192,9 +202,10 @@ def main():
         type=Path,
         help=show_default(
             "Поддерживает следующие заполнители:"
-            " #number, #track-artist, #album-artist, #title,"
+            " #number, #track-artist, #track-artist-amp, #track-artist-semicolon, #album-artist, #title,"
             " #album, #year, #artist-id, #album-id, #track-id, #number-padded,"
-            " #disc-number, #disc-number-padded"
+            " #disc-number, #disc-number-padded, #composer, #composer-amp, #composer-semicolon,"
+            " #writer, #writer-amp, #writer-semicolon, #lyricist, #lyricist-amp, #lyricist-semicolon"
         ),
     )
 
@@ -323,6 +334,10 @@ def main():
     track_counter = 0
     progress_status = ""
     covers_cache = {}
+    needs_path_credits = any(
+        placeholder in str(args.path_pattern)
+        for placeholder in ("#composer", "#writer", "#lyricist")
+    )
     for track in result_tracks:
         if total_track_count:
             track_counter += 1
@@ -332,10 +347,13 @@ def main():
             print(f"{progress_status}Трек {get_artists(track)} - {track.title} не доступен для скачивания")
             continue
 
+        credits = core.fetch_track_credits(client, track.id) if needs_path_credits else None
         save_path = args.dir / core.prepare_base_path(
             args.path_pattern,
             track,
             args.unsafe_path,
+            credits=credits,
+            **({"normalize_titles": True} if args.normalize_titles else {}),
         )
         if args.skip_existing:
             if any(
@@ -343,24 +361,36 @@ def main():
             ):
                 continue
 
+        # Fetch tag-only credits after skipping existing files.
+        # An empty dict is a completed request, not a reason to retry.
+        if args.add_credits and credits is None:
+            credits = core.fetch_track_credits(client, track.id)
+
         save_dir = save_path.parent
         if not save_dir.is_dir():
             save_dir.mkdir(parents=True)
 
         downloadable = core.to_downloadable_track(track, args.quality, save_path)
+        downloadable.credits = credits
         bitrate = downloadable.download_info.bitrate
         format_info = "[" + downloadable.download_info.file_format.codec.name
         if bitrate > 0:
             format_info += f" {bitrate}kbps"
         format_info += "]"
         print(f"{progress_status}{format_info} Загружается {downloadable.path}")
-        core.download_track(
-            track_info=downloadable,
-            lyrics_format=args.lyrics_format,
-            embed_cover=args.embed_cover,
-            cover_resolution=args.cover_resolution,
-            covers_cache=covers_cache,
-            compatibility_level=args.compatibility_level,
-        )
+        try:
+            core.download_track(
+                track_info=downloadable,
+                lyrics_format=args.lyrics_format,
+                embed_cover=args.embed_cover,
+                cover_resolution=args.cover_resolution,
+                covers_cache=covers_cache,
+                compatibility_level=args.compatibility_level,
+                add_credits=args.add_credits,
+                **({"normalize_titles": True} if args.normalize_titles else {}),
+            )
+        except core.FileSaveError as error:
+            logger.error("%s", error)
+            return 1
         if args.delay > 0:
             time.sleep(args.delay)

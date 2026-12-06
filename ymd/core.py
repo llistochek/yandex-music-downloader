@@ -1,10 +1,14 @@
 import datetime as dt
 import hashlib
+import os
 import re
 import sys
 import time
 import typing
+import logging
+import unicodedata
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import IntEnum, auto
 from pathlib import Path
@@ -24,10 +28,13 @@ from mutagen.id3._frames import (
     TRCK,
     USLT,
     WOAF,
+    TCOM,
+    TEXT,
 )
 from mutagen.id3._specs import ID3TimeStamp, PictureType
 from mutagen.mp3 import MP3
 from mutagen.mp4 import MP4, MP4Cover
+from mutagen.mp4 import MP4FreeForm
 from strenum import LowercaseStrEnum
 from yandex_music import (
     Album,
@@ -51,6 +58,10 @@ SAFE_PATH_CLEAR_RE = re.compile(r"([^\w\-\'() ]|^\s+|[.\s]+$)")
 
 DEFAULT_PATH_PATTERN = Path("#album-artist", "#album", "#number - #title")
 DEFAULT_COVER_RESOLUTION = 400
+
+# Optional credits must not inherit unlimited network retries.
+MAX_CREDIT_RETRIES = 2
+_fetching_credits = ContextVar("fetching_credits", default=False)
 
 MIN_COMPATIBILITY_LEVEL = 0
 MAX_COMPATIBILITY_LEVEL = 1
@@ -86,6 +97,7 @@ class DownloadableTrack:
     download_info: CustomDownloadInfo
     path: Path
     track: Track
+    credits: Optional[dict[str, str]] = None
 
 
 @dataclass
@@ -108,11 +120,14 @@ def init_client(
 
     def retry_wrapper(*args, **kwargs):
         try_count = 0
+        retry_limit = max_try_count
+        if _fetching_credits.get():
+            retry_limit = min(max_try_count or MAX_CREDIT_RETRIES, MAX_CREDIT_RETRIES)
         while True:
             try:
                 return original_wrapper(*args, **kwargs)
             except NetworkError as error:
-                if max_try_count == 0 or try_count < max_try_count:
+                if retry_limit == 0 or try_count < retry_limit:
                     try_count += 1
                     time.sleep(retry_delay)
                     continue
@@ -131,21 +146,57 @@ def full_title(obj: YandexMusicModel) -> str:
     return result
 
 
+
+def normalize_dashes(value: str) -> str:
+    """Use a short hyphen without surrounding whitespace in metadata."""
+    return re.sub(r"\s*[-‐‑‒–—―−]\s*", "-", value)
+
+
+def normalize_title(value: str) -> str:
+    """Normalize titles without discarding intentional Cyrillic casing."""
+    value = normalize_dashes(value)
+    if not any(char.isalpha() and "CYRILLIC" in unicodedata.name(char, "") for char in value):
+        return value.title()
+    if not any(char.islower() for char in value):
+        value = value.lower()
+    for index, char in enumerate(value):
+        if char.isalpha():
+            return value[:index] + char.upper() + value[index + 1:]
+    return value
+
+
+def normalized_full_title(obj: YandexMusicModel) -> str:
+    # Normalize title and version separately, before composing the full title.
+    result = obj["title"]
+    if result is None:
+        return ""
+    result = normalize_title(result)
+    if version := obj["version"]:
+        result += f" ({normalize_title(version)})"
+    return result
+
+
 def prepare_base_path(
-    path_pattern: Path, track: Track, unsafe_path: bool = False
+    path_pattern: Path, track: Track, unsafe_path: bool = False,
+    credits: Optional[dict[str, str]] = None,
+    normalize_titles: bool = False,
 ) -> Path:
     path_str = str(path_pattern)
     album = None
-    album_artist = None
+    album_artist_names = None
+    track_artist_names = None
+    amp_track_artists = []
     track_artist = None
     track_position = None
     if albums := track.albums:
         album = albums[0]
         track_position = album.track_position
         if artists := album.artists:
-            album_artist = artists[0]
+            album_artist_names = ", ".join(a.name for a in artists if a.name) or None
     if artists := track.artists:
         track_artist = artists[0]
+        amp_track_artists = [a.name for a in artists if a.name]
+        track_artist_names = ", ".join(amp_track_artists) or None
     is_multi_disc = False
     if album and getattr(album, "volumes", None) and len(album.volumes) > 1:
         is_multi_disc = True
@@ -193,33 +244,147 @@ def prepare_base_path(
         "#number": number_val,
         "#disc-number-padded": disc_number_padded_val,
         "#disc-number": disc_number_val,
-        "#album-artist": album_artist.name if album_artist else None,
-        "#track-artist": track_artist.name if track_artist else None,
+        "#album-artist": album_artist_names,
+        "#track-artist": track_artist_names,
         "#artist-id": track_artist.id if track_artist else None,
         "#album-id": album.id if album else None,
         "#track-id": track.id,
-        "#title": full_title(track),
-        "#album": full_title(album) if album else None,
+        "#title": normalized_full_title(track) if normalize_titles else full_title(track),
+        "#album": (normalized_full_title(album) if normalize_titles else full_title(album)) if album else None,
         "#year": album.year if album else None,
     }
-    for placeholder, replacement in repl_dict.items():
-        replacement = str(replacement)
-        if not unsafe_path:
-            clear_re = SAFE_PATH_CLEAR_RE
-        else:
-            clear_re = UNSAFE_PATH_CLEAR_RE
-        replacement = clear_re.sub("_", replacement)
-        path_str = path_str.replace(placeholder, replacement)
+    credits = credits or {}
+    credit_replacements = {
+        "#composer": credits.get("composer", ""),
+        "#writer": credits.get("composer", ""),
+        "#lyricist": credits.get("lyricist", ""),
+    }
+    if normalize_titles:
+        for key in ("#album-artist", "#track-artist"):
+            value = repl_dict[key]
+            if isinstance(value, str):
+                repl_dict[key] = normalize_dashes(value.title())
+        credit_replacements = {key: value.title() for key, value in credit_replacements.items()}
+    clear_re = UNSAFE_PATH_CLEAR_RE if unsafe_path else SAFE_PATH_CLEAR_RE
+    # Clean individual names before joining so the requested separator survives.
+    cleaned_track_artists = [
+        clear_re.sub("_", normalize_dashes(name.title()) if normalize_titles else name)
+        for name in amp_track_artists
+    ]
+    artist_replacements = {
+        "#track-artist-amp": " & ".join(cleaned_track_artists) or "None",
+        "#track-artist-semicolon": ";".join(cleaned_track_artists) or "None",
+    }
+    # Credits arrive as comma-separated strings, unlike the artist objects.
+    for placeholder, value in credit_replacements.items():
+        names = [clear_re.sub("_", name.strip()) for name in value.split(",") if name.strip()]
+        artist_replacements[placeholder + "-amp"] = " & ".join(names)
+        artist_replacements[placeholder + "-semicolon"] = ";".join(names)
+    # Prepare replacement values once. Match longer placeholders first so
+    # variants such as #track-artist-amp are not consumed by #track-artist.
+    replacements = {
+        key: clear_re.sub("_", str(value)) for key, value in repl_dict.items()
+    }
+    replacements.update({
+        key: clear_re.sub("_", value) for key, value in credit_replacements.items()
+    })
+    replacements.update(artist_replacements)
+    placeholder_re = re.compile("|".join(
+        re.escape(key) for key in sorted(replacements, key=len, reverse=True)
+    ))
+
+    # Render each original path component before Path can discard empty ones.
+    # Keep the fallback local to the path; never change the credits dictionary.
+    # Preserve drive-relative paths (for example C:folder on Windows).
+    drive_prefix = path_pattern.drive if not path_pattern.root else ""
+    rendered_components = []
+    for component in path_str[len(drive_prefix):].split(os.sep):
+        missing_credit = False
+
+        def replace_placeholder(match: re.Match) -> str:
+            nonlocal missing_credit
+            placeholder = match.group(0)
+            replacement = replacements[placeholder]
+            if not replacement.strip() and placeholder.startswith(
+                ("#composer", "#writer", "#lyricist")
+            ):
+                missing_credit = True
+            return replacement
+
+        # re.sub scans the original component, not the returned metadata.
+        rendered = placeholder_re.sub(replace_placeholder, component)
+        if missing_credit and rendered.strip() in ("", ".", ".."):
+            rendered = "Автор не заполнен"
+        rendered_components.append(rendered)
+    path_str = drive_prefix + os.sep.join(rendered_components)
     path = Path(path_str)
 
+    # Windows limits filename components in UTF-16 code units, not UTF-8 bytes.
+    # UTF-16-LE has no BOM and uses two bytes per code unit.
+    filename_encoding = "utf-16-le" if sys.platform == "win32" else sys.getfilesystemencoding()
+    filename_byte_limit = MAX_FILE_NAME_BYTE_LENGTH_WITHOUT_SUFFIX * (2 if sys.platform == "win32" else 1)
     trimmed_parts = [
         text_utils.remove_characters_to_satisfy_byte_length(
-            part, sys.getfilesystemencoding(), MAX_FILE_NAME_BYTE_LENGTH_WITHOUT_SUFFIX
+            part, filename_encoding, filename_byte_limit
         )
         for part in path.parts
     ]
     return Path(*trimmed_parts)
 
+def fetch_track_credits(
+    client: Client,
+    track_id: Union[int, str],
+) -> dict[str, str]:
+    result: dict[str, str] = {}
+
+    role_mapping = {
+        "автор музыки": "composer",
+        "автор текста": "lyricist",
+        "composer": "composer",
+        "lyricist": "lyricist",
+    }
+
+    try:
+        context_token = _fetching_credits.set(True)
+        try:
+            response = client.tracks_credits(track_id)
+        finally:
+            _fetching_credits.reset(context_token)
+
+        if not response or not response.credits:
+            return result
+
+        for credit in response.credits:
+            if not credit.title or not credit.value:
+                continue
+
+            role = role_mapping.get(
+                credit.title.strip().casefold()
+            )
+
+            if role is None:
+                continue
+
+            value = credit.value.strip()
+
+            if not value:
+                continue
+
+            if role in result:
+                if result[role] != value:
+                    result[role] += ", " + value
+            else:
+                result[role] = value
+
+    except Exception as error:
+        logging.getLogger("yandex-music-downloader").error(
+            "Не удалось получить авторов трека %s: %s",
+            track_id,
+            error,
+        )
+        return {}
+
+    return result
 
 def set_tags(
     path: Path,
@@ -228,6 +393,8 @@ def set_tags(
     lyrics: Optional[str],
     album_cover: Optional[AlbumCover],
     compatibility_level: int,
+    credits: Optional[dict[str, str]] = None,
+    normalize_titles: bool = False,
 ) -> None:
     file_type = CONTAINER_MUTAGEN_MAPPING.get(container)
     if file_type is None:
@@ -242,6 +409,13 @@ def set_tags(
     genre = None
     if album.genre:
         genre = album.genre
+    if normalize_titles:
+        album_title = normalized_full_title(album)
+        track_title = normalized_full_title(track)
+        track_artists = [normalize_dashes(name.title()) for name in track_artists]
+        album_artists = [normalize_dashes(name.title()) for name in album_artists]
+        if genre:
+            genre = genre.title()
     track_number = None
     disc_number = None
     if position := album.track_position:
@@ -349,7 +523,46 @@ def set_tags(
     else:
         raise RuntimeError("Unknown file format")
 
+
+    # Optional composition credits
+    if credits:
+        composer = credits.get("composer")
+        lyricist = credits.get("lyricist")
+        if normalize_titles:
+            composer = composer.title() if composer else composer
+            lyricist = lyricist.title() if lyricist else lyricist
+
+        if isinstance(tag, MP3):
+            if composer:
+                tag["TCOM"] = TCOM(
+                    encoding=3,
+                    text=composer,
+                )
+
+            if lyricist:
+                tag["TEXT"] = TEXT(
+                    encoding=3,
+                    text=lyricist,
+                )
+
+        elif isinstance(tag, MP4):
+            if composer:
+                tag["\xa9wrt"] = composer
+
+            if lyricist:
+                tag["----:com.apple.iTunes:LYRICIST"] = [
+                    MP4FreeForm(lyricist.encode("utf-8"))
+                ]
+
+        elif isinstance(tag, FLAC):
+            if composer:
+                tag["composer"] = composer
+
+            if lyricist:
+                tag["lyricist"] = lyricist
+
     tag.save()
+
 
 
 def download_track(
@@ -359,6 +572,8 @@ def download_track(
     embed_cover: bool = False,
     covers_cache: Optional[dict[int, AlbumCover]] = None,
     compatibility_level: int = 1,
+    add_credits: bool = False,
+    normalize_titles: bool = False,
 ):
     if embed_cover and covers_cache is None:
         raise RuntimeError("covers_cache isn't provided")
@@ -411,6 +626,14 @@ def download_track(
     download_info = track_info.download_info
     track_data = api.download_track(client, download_info)
 
+    credits = None
+
+    if add_credits:
+        credits = track_info.credits
+        if credits is None:
+            # Keep direct callers of download_track() backward compatible.
+            credits = fetch_track_credits(client, track.id)
+
     write_via_temporary_file(
         track_data,
         target_path,
@@ -421,9 +644,10 @@ def download_track(
             text_lyrics,
             cover,
             compatibility_level,
+            credits=credits,
+            **({"normalize_titles": True} if normalize_titles else {}),
         ),
     )
-
 
 def to_downloadable_track(
     track: Track, quality: CoreTrackQuality, base_path: Path
@@ -456,6 +680,10 @@ def to_downloadable_track(
     )
 
 
+class FileSaveError(OSError):
+    """A filesystem error while saving a downloaded file."""
+
+
 def write_via_temporary_file(
     data: bytes,
     target_path: Path,
@@ -469,8 +697,22 @@ def write_via_temporary_file(
         temporary_file.write_bytes(data)
         if temporary_file_hook is not None:
             temporary_file_hook(temporary_file)
-    except InterruptedError as e:
-        temporary_file.unlink()
-        raise e
-    temporary_file.rename(target_path)
+        # Unlike rename(), replace() also overwrites existing files on Windows.
+        temporary_file.replace(target_path)
+    except BaseException as error:
+        # Clean up on write, tagging, replacement or interruption failures.
+        # Do not let a cleanup error hide the original failure.
+        try:
+            temporary_file.unlink(missing_ok=True)
+        except OSError as cleanup_error:
+            logging.getLogger("yandex-music-downloader").error(
+                "Не удалось удалить временный файл %s: %s",
+                temporary_file,
+                cleanup_error,
+            )
+        if isinstance(error, OSError) and not isinstance(error, InterruptedError):
+            raise FileSaveError(
+                f"Не удалось сохранить файл {target_path}: {error}"
+            ) from error
+        raise
     return target_path
