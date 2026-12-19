@@ -1,5 +1,12 @@
+import asyncio
 import sys
 
-from .cli import main
+from ymd import cli
 
-sys.exit(main())
+
+def main():
+    sys.exit(asyncio.run(cli.main()))
+
+
+if __name__ == "__main__":
+    main()

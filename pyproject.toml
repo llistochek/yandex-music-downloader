@@ -5,39 +5,43 @@ description = "Загрузчик музыки с сервиса Яндекс.М
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
-    "StrEnum",
-    "mutagen>=1.47.0",
-    "pycryptodome",
-    "yandex-music>=3.0.0",
+  "aiohttp>=3.14.5",
+  "mutagen>=1.47.0",
+  "pycryptodome",
+  "yandex-music>=3.0.0",
 ]
 
 [project.scripts]
-yandex-music-downloader = "ymd.cli:main"
+yandex-music-downloader = "ymd.__main__:main"
+ymd = "ymd.__main__:main"
+
+[dependency-groups]
+dev = [
+  "ruff>=0.17.6",
+  "ty>=0.0.115",
+]
 
 [build-system]
 requires = ["setuptools", "setuptools-git"]
 build-backend = "setuptools.build_meta"
 
-[dependency-groups]
-dev = [
-    "ruff>=0.17.6",
-    "ty>=0.0.115",
-]
-
 [tool.ruff]
-line-length = 120
+line-length = 88
 
 [tool.ruff.lint]
 select = ["ALL"]
 ignore = [
-    "RUF001",  # Allow ambiguous unicode characters strings
-    "RUF002",  # Allow ambiguous unicode characters docstrings
-    "D",  # Disable required docstirngs
-    "CPY",  # Disable required copyright notice
-    "TC001",  # Disable required type-checking block
-    "TC002",  # Disable required type-checking block
-    "TC003",  # Disable required type-checking block
-    "T201",  # Allow print's
+  "COM812",  # Conflict with format magic comma
+  "RUF001",  # Allow ambiguous unicode characters strings
+  "RUF002",  # Allow ambiguous unicode characters docstrings
+  "D",  # Disable required docstirngs
+  "CPY",  # Disable required copyright notice
+  "TC001",  # Disable required type-checking block
+  "TC002",  # Disable required type-checking block
+  "TC003",  # Disable required type-checking block
+  "T201",  # Allow print's
+  "S311",  # Allow random module
+  "ANN",  # ty handles this
 ]
 pycodestyle.max-line-length = 120
 pylint.max-args = 7

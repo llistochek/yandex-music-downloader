@@ -1,15 +1,14 @@
 import base64
 import hashlib
 import hmac
-import secrets
+import random
 import time
-import typing
 from dataclasses import dataclass
 from enum import Enum, auto
 
 from Crypto.Cipher import AES
 from strenum import StrEnum
-from yandex_music import Client, Track
+from yandex_music import ClientAsync, Track
 from yandex_music.exceptions import NetworkError, UnauthorizedError
 from yandex_music.utils.sign_request import DEFAULT_SIGN_KEY
 
@@ -26,13 +25,13 @@ class Codec(Enum):
     AAC = auto()
 
 
-@dataclass
+@dataclass(slots=True, frozen=True)
 class FileFormat:
     container: Container
     codec: Codec
 
 
-FILE_FORMAT_MAPPING = {
+_CODEC_TO_FILE_FORMAT = {
     "flac": FileFormat(Container.FLAC, Codec.FLAC),
     "flac-mp4": FileFormat(Container.MP4, Codec.FLAC),
     "mp3": FileFormat(Container.MP3, Codec.MP3),
@@ -49,54 +48,54 @@ class ApiTrackQuality(StrEnum):
     LOSSLESS = "lossless"
 
 
-@dataclass
-class CustomDownloadInfo:
+@dataclass(slots=True, frozen=True)
+class TrackDownloadInfo:
     quality: str
     file_format: FileFormat
     urls: list[str]
     decryption_key: str
     bitrate: int
 
+    @property
+    def any_download_url(self) -> str:
+        return random.choice(self.urls)
 
-def get_download_info(track: Track, quality: ApiTrackQuality) -> CustomDownloadInfo:
-    client = typing.cast("Client | None", track.client)
 
-    if client is None:
-        msg = "No client in track"
-        raise RuntimeError(msg)
-
-    timestamp = int(time.time())
-    params = {
-        "ts": timestamp,
+async def get_download_info(track: Track, track_quality: ApiTrackQuality, client: ClientAsync) -> TrackDownloadInfo:
+    current_timestamp = int(time.time())
+    get_file_info_params = {
+        "ts": current_timestamp,
         "trackId": track.id,
-        "quality": quality,
-        "codecs": ",".join(FILE_FORMAT_MAPPING.keys()),
+        "quality": track_quality,
+        "codecs": ",".join(_CODEC_TO_FILE_FORMAT.keys()),
         "transports": "encraw",
     }
+
+    params_values = [str(e) for e in get_file_info_params.values()]
     hmac_sign = hmac.new(
-        DEFAULT_SIGN_KEY.encode(),
-        "".join(str(e) for e in params.values()).replace(",", "").encode(),
-        hashlib.sha256,
+        key=DEFAULT_SIGN_KEY.encode(),
+        msg="".join(params_values).replace(",", "").encode(),
+        digestmod=hashlib.sha256,
     )
     sign = base64.b64encode(hmac_sign.digest()).decode()[:-1]
-    params["sign"] = sign
+    get_file_info_params["sign"] = sign
 
     try:
-        resp = client.request.get(
+        resp: dict = await client.request.get(
             "https://api.music.yandex.net/get-file-info",
-            params=params,
-        )
+            params=get_file_info_params,
+        )  # ty: ignore[invalid-assignment]
     except NetworkError, UnauthorizedError:
         print(f'Cant download: "{get_artists(track)}" - "{track.title}"')
         raise
-    resp = typing.cast("dict", resp)
+
     download_info = resp["downloadInfo"]
     raw_codec = download_info["codec"]
-    file_format = FILE_FORMAT_MAPPING.get(raw_codec)
+    file_format = _CODEC_TO_FILE_FORMAT.get(raw_codec)
     if file_format is None:
         msg = f"Unknown codec: {raw_codec}"
         raise ValueError(msg)
-    return CustomDownloadInfo(
+    return TrackDownloadInfo(
         quality=download_info["quality"],
         file_format=file_format,
         urls=download_info["urls"],
@@ -105,10 +104,10 @@ def get_download_info(track: Track, quality: ApiTrackQuality) -> CustomDownloadI
     )
 
 
-def download_track(client: Client, download_info: CustomDownloadInfo) -> bytes:
-    data = client.request.retrieve(secrets.choice(download_info.urls))
-    if decryption_key := download_info.decryption_key:
-        data = decrypt_data(data, decryption_key)
+async def get_track(download_info: TrackDownloadInfo, client: ClientAsync) -> bytes:
+    data = await client.request.retrieve(download_info.any_download_url)
+    if download_info.decryption_key:
+        data = decrypt_data(data, download_info.decryption_key)
     return data
 
 

@@ -3,7 +3,6 @@ import hashlib
 import re
 import sys
 import time
-import typing
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import IntEnum, auto
@@ -31,7 +30,7 @@ from mutagen.mp4 import MP4, MP4Cover
 from strenum import LowercaseStrEnum
 from yandex_music import (
     Album,
-    Client,
+    ClientAsync,
     Track,
     YandexMusicModel,
 )
@@ -41,7 +40,7 @@ from ymd import api, text_utils
 from ymd.api import (
     ApiTrackQuality,
     Container,
-    CustomDownloadInfo,
+    TrackDownloadInfo,
     get_download_info,
 )
 from ymd.mime_utils import MimeType, guess_mime_type
@@ -57,7 +56,9 @@ MAX_COMPATIBILITY_LEVEL = 1
 
 AUDIO_FILE_SUFFIXES = {".mp3", ".flac", ".m4a"}
 TEMPORARY_FILE_NAME_TEMPLATE = ".yandex-music-downloader.{}.tmp"
-MAX_FILE_NAME_BYTE_LENGTH_WITHOUT_SUFFIX = 255 - max(len(suffix) for suffix in AUDIO_FILE_SUFFIXES)
+MAX_FILE_NAME_BYTE_LENGTH_WITHOUT_SUFFIX = 255 - max(
+    len(suffix) for suffix in AUDIO_FILE_SUFFIXES
+)
 
 
 class TrackQuality(IntEnum):
@@ -81,7 +82,7 @@ CONTAINER_MUTAGEN_MAPPING: dict[Container, type[mutagen.FileType]] = {
 
 @dataclass
 class DownloadableTrack:
-    download_info: CustomDownloadInfo
+    download_info: TrackDownloadInfo
     path: Path
     track: Track
 
@@ -94,7 +95,7 @@ class AlbumCover:
 
 @dataclass(slots=True, frozen=True)
 class DownloadConfig:
-    quality: TrackQuality
+    quality: ApiTrackQuality
     download_dir: Path
     path_pattern: Path
     unsafe_path: bool
@@ -143,27 +144,32 @@ class TrackMeta:
     album_cover: AlbumCover | None
 
 
-def init_client(token: str, retry_config: RetryConfig) -> Client:
+async def init_client(token: str, retry_config: RetryConfig) -> ClientAsync:
     retry_config.validate()
 
-    client = Client(token)
+    client = ClientAsync(token)
     client.request.set_timeout(retry_config.timeout)
 
-    client.request._request_wrapper = _add_retry(client.request._request_wrapper, retry_config)  # noqa: SLF001
-    return client.init()
+    client.request._request_wrapper = _add_retry(
+        client.request._request_wrapper, retry_config
+    )
+    return await client.init()
 
 
 def _add_retry[**ParamsP, ReturnT](
     func: Callable[ParamsP, ReturnT],
     retry_config: RetryConfig,
 ) -> Callable[ParamsP, ReturnT]:
-    def retry_wrapper(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+    def retry_wrapper(*args, **kwargs):
         try_count = 0
         while True:
             try:
                 return func(*args, **kwargs)
             except NetworkError:
-                if retry_config.max_try_count == 0 or try_count < retry_config.max_try_count:
+                if (
+                    retry_config.max_try_count == 0
+                    or try_count < retry_config.max_try_count
+                ):
                     try_count += 1
                     time.sleep(retry_config.retry_delay)
                     continue
@@ -200,12 +206,16 @@ def prepare_base_path(
     if artists := track.artists:
         track_artist = artists[0]
     is_multi_disc = False
-    if (album and (album_volumes := getattr(album, "volumes", None)) and len(album_volumes) > 1) or (
-        track_position and track_position.volume and track_position.volume > 1
-    ):
+    if (
+        album
+        and (album_volumes := getattr(album, "volumes", None))
+        and len(album_volumes) > 1
+    ) or (track_position and track_position.volume and track_position.volume > 1):
         is_multi_disc = True
 
-    has_disc_placeholder = "#disc-number" in path_str or "#disc-number-padded" in path_str
+    has_disc_placeholder = (
+        "#disc-number" in path_str or "#disc-number-padded" in path_str
+    )
 
     disc_number_val = None
     disc_number_padded_val = None
@@ -214,7 +224,11 @@ def prepare_base_path(
 
     if track_position and track_position.volume is not None:
         disc_number_val = str(track_position.volume)
-        disc_count = len(album_volumes) if (album_volumes := getattr(album, "volumes", None)) else track_position.volume
+        disc_count = (
+            len(album_volumes)
+            if (album_volumes := getattr(album, "volumes", None))
+            else track_position.volume
+        )
         disc_pad_len = max(2, len(str(disc_count)))
         disc_number_padded_val = str(track_position.volume).zfill(disc_pad_len)
 
@@ -389,7 +403,9 @@ def _set_mp4_tags(tag: MP4, track_meta: TrackMeta, *, compatibility_level: int) 
         if mp4_image_format is None:
             msg = "Unsupported cover type"
             raise RuntimeError(msg)
-        tag["covr"] = [MP4Cover(track_meta.album_cover.data, imageformat=mp4_image_format)]
+        tag["covr"] = [
+            MP4Cover(track_meta.album_cover.data, imageformat=mp4_image_format)
+        ]
     tag["\xa9cmt"] = track_meta.track_url
 
 
@@ -419,27 +435,41 @@ def _set_flac_tags(tag: FLAC, track_meta: TrackMeta) -> None:
     tag["comment"] = track_meta.track_url
 
 
-def download_track(track_info: DownloadableTrack, download_config: DownloadConfig) -> None:
+async def download_track(
+    track_info: DownloadableTrack, download_config: DownloadConfig
+) -> None:
     target_path = track_info.path
     track = track_info.track
-    client = typing.cast("Client | None", track.client)
-    if client is None:
-        msg = "No client in track"
-        raise RuntimeError(msg)
+    client = track.client
+
+    if not isinstance(client, ClientAsync):
+        msg = "Incorrect client in track"
+        raise TypeError(msg)
 
     text_lyrics = None
-    if download_config.lyrics_format != LyricsFormat.NONE and (lyrics_info := track.lyrics_info):
-        if download_config.lyrics_format == LyricsFormat.LRC and lyrics_info.has_available_sync_lyrics:
+    if download_config.lyrics_format != LyricsFormat.NONE and (
+        lyrics_info := track.lyrics_info
+    ):
+        if (
+            download_config.lyrics_format == LyricsFormat.LRC
+            and lyrics_info.has_available_sync_lyrics
+        ):
             lrc_path = target_path.with_suffix(".lrc")
-            if not lrc_path.is_file() and (track_lyrics := track.get_lyrics(format_="LRC")):
+            if not lrc_path.is_file() and (
+                track_lyrics := track.get_lyrics(format_="LRC")
+            ):
                 lyrics = track_lyrics.fetch_lyrics()
                 write_via_temporary_file(lyrics.encode("utf-8"), lrc_path)
-        elif lyrics_info.has_available_text_lyrics and (track_lyrics := track.get_lyrics(format_="TEXT")):
+        elif lyrics_info.has_available_text_lyrics and (
+            track_lyrics := track.get_lyrics(format_="TEXT")
+        ):
             text_lyrics = track_lyrics.fetch_lyrics()
 
     embeded_cover: AlbumCover | None = None
     if track.cover_uri is not None:
-        album_cover = _download_track_cover(track, download_config.cover_resolution, download_config.covers_cache)
+        album_cover = await _download_track_cover(
+            track, download_config.cover_resolution, download_config.covers_cache
+        )
         if download_config.embed_cover:
             embeded_cover = album_cover
         else:
@@ -453,7 +483,7 @@ def download_track(track_info: DownloadableTrack, download_config: DownloadConfi
                 write_via_temporary_file(album_cover.data, cover_path)
 
     download_info = track_info.download_info
-    track_data = api.download_track(client, download_info)
+    track_data = await api.get_track(download_info, client)
 
     write_via_temporary_file(
         track_data,
@@ -469,7 +499,9 @@ def download_track(track_info: DownloadableTrack, download_config: DownloadConfi
     )
 
 
-def _download_track_cover(track: Track, cover_resolution: int, covers_cache: dict[int, AlbumCover]) -> AlbumCover:
+async def _download_track_cover(
+    track: Track, cover_resolution: int, covers_cache: dict[int, AlbumCover]
+) -> AlbumCover:
     cached_album_cover: AlbumCover | None = None
     album_id: int | None = None
     if track.albums:
@@ -479,8 +511,10 @@ def _download_track_cover(track: Track, cover_resolution: int, covers_cache: dic
     if cached_album_cover is not None:
         return cached_album_cover
 
-    cover_size = "orig" if cover_resolution == -1 else f"{cover_resolution}x{cover_resolution}"
-    cover_bytes = track.download_cover_bytes(size=cover_size)
+    cover_size = (
+        "orig" if cover_resolution == -1 else f"{cover_resolution}x{cover_resolution}"
+    )
+    cover_bytes = await track.download_cover_bytes_async(size=cover_size)
     mime_type = guess_mime_type(cover_bytes)
     if mime_type is None:
         msg = "Unknown cover mime type"
@@ -494,20 +528,26 @@ def _download_track_cover(track: Track, cover_resolution: int, covers_cache: dic
     return album_cover
 
 
-def to_downloadable_track(
+async def to_downloadable_track(
     track: Track,
-    quality: TrackQuality,
+    quality: ApiTrackQuality,
     base_path: Path,
 ) -> DownloadableTrack:
     api_quality = ApiTrackQuality.NORMAL
-    if quality == TrackQuality.LOW:
+    if quality == ApiTrackQuality.LOW:
         api_quality = ApiTrackQuality.LOW
-    elif quality == TrackQuality.NORMAL:
+    elif quality == ApiTrackQuality.NORMAL:
         api_quality = ApiTrackQuality.NORMAL
-    elif quality == TrackQuality.LOSSLESS:
+    elif quality == ApiTrackQuality.LOSSLESS:
         api_quality = ApiTrackQuality.LOSSLESS
 
-    download_info = get_download_info(track, api_quality)
+    if not isinstance(track.client, ClientAsync):
+        msg = "Incorrect client in track"
+        raise TypeError(msg)
+
+    download_info = await get_download_info(
+        track=track, track_quality=api_quality, client=track.client
+    )
     container = download_info.file_format.container
 
     match container:
@@ -534,7 +574,9 @@ def write_via_temporary_file(
     temporary_file_hook: Callable[[Path], None] | None = None,
 ) -> Path:
     target_name = hashlib.sha256(target_path.name.encode()).hexdigest()
-    temporary_file = target_path.parent / (TEMPORARY_FILE_NAME_TEMPLATE.format(target_name))
+    temporary_file = target_path.parent / (
+        TEMPORARY_FILE_NAME_TEMPLATE.format(target_name)
+    )
     try:
         temporary_file.write_bytes(data)
         if temporary_file_hook is not None:
