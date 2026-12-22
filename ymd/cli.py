@@ -11,6 +11,7 @@ from typing import Optional, Union
 from urllib.parse import urlparse
 
 from yandex_music import Album, Track
+from yandex_music.exceptions import UnauthorizedError
 
 from ymd import core
 
@@ -259,7 +260,7 @@ def main():
         def filter_album(album: Album) -> bool:
             title = album.title
             if album.id is None or not album.available:
-                print(f'Альбом "{title}" не доступен для скачивания')
+                print(f'Альбом "{title}" недоступен для скачивания')
             elif args.only_music and album.meta_type != "music":
                 print(f'Альбом "{title}" пропущен т.к. не является музыкальным')
             elif args.stick_to_artist and album.artists[0].id != int(args.artist_id):
@@ -329,7 +330,7 @@ def main():
             progress_status = f"[{track_counter}/{total_track_count}] "
 
         if not track.available:
-            print(f"{progress_status}Трек {get_artists(track)} - {track.title} не доступен для скачивания")
+            print(f"{progress_status}Трек {get_artists(track)} - {track.title} недоступен для скачивания")
             continue
 
         save_path = args.dir / core.prepare_base_path(
@@ -347,7 +348,14 @@ def main():
         if not save_dir.is_dir():
             save_dir.mkdir(parents=True)
 
-        downloadable = core.to_downloadable_track(track, args.quality, save_path)
+        try:
+            downloadable = core.to_downloadable_track(track, args.quality, save_path)
+        except UnauthorizedError:
+            print(
+                f"{progress_status}Трек {get_artists(track)} - {track.title} "
+                "недоступен для скачивания"
+            )
+            continue
         bitrate = downloadable.download_info.bitrate
         format_info = "[" + downloadable.download_info.file_format.codec.name
         if bitrate > 0:
