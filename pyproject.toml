@@ -1,22 +1,57 @@
-[build-system]
-requires = [
-    "setuptools",
-    "setuptools-git"
-]
-build-backend = "setuptools.build_meta"
-
 [project]
-name = "yandex-music-downloader"
+name = "ymd"
 version = "3.5.6"
 description = "Загрузчик музыки с сервиса Яндекс.Музыка"
-requires-python = ">=3.9"
 readme = "README.md"
+requires-python = ">=3.14"
 dependencies = [
-    "yandex-music>=3.0.0",
-    "mutagen>=1.47.0",
-    "StrEnum",
-    "pycryptodome"
+  "aiohttp>=3.14.5",
+  "backoff>=2.2.1",
+  "mutagen>=1.47.0",
+  "pycryptodome",
+  "rich-click>=1.9.9",
+  "structlog>=26.1.0",
+  "yandex-music>=3.0.0",
 ]
 
 [project.scripts]
-yandex-music-downloader = "ymd.cli:main"
+ymd = "ymd.__main__:main"
+
+[dependency-groups]
+dev = [
+  "import-linter>=2.18",
+  "ruff>=0.17.6",
+  "ty>=0.0.115",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.importlinter]
+root_package = "ymd"
+
+[[tool.importlinter.contracts]]
+name = "App layers"
+type = "layers"
+layers = ["__main__", "cli", "downloader", "api", "file", "log|mime_utils|text_utils"]
+containers = ["ymd"]
+
+[tool.ruff]
+line-length = 88
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+  "COM812",  # Conflict with format magic comma
+  "RUF001",  # Allow ambiguous unicode characters strings
+  "RUF002",  # Allow ambiguous unicode characters docstring
+  "D",  # Disable required docstring
+  "CPY",  # Disable required copyright notice
+  "TC001",  # Disable required type-checking block
+  "TC002",  # Disable required type-checking block
+  "TC003",  # Disable required type-checking block
+  "S311",  # Allow random module
+]
+pycodestyle.max-line-length = 120
+pylint.max-args = 7

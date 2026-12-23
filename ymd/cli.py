@@ -1,18 +1,31 @@
-#!/bin/python3
-import argparse
-import itertools
-import logging
+import asyncio
 import re
-import time
-from argparse import ArgumentTypeError
-from collections.abc import Callable, Generator, Iterable
+import warnings
+from collections.abc import AsyncGenerator, AsyncIterable, Callable
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, override
 from urllib.parse import urlparse
 
-from yandex_music import Album, Track
+import rich_click as click
+from click import Choice, Context, IntRange, Parameter, ParamType
+from rich_click import UsageError
+from yandex_music import Album, ClientAsync, Track
+from yandex_music.utils.request_async import Request
 
-from ymd import core
+from ymd import api
+from ymd.api import (
+    DEFAULT_TIMEOUT_SECONDS,
+    TrackQuality,
+)
+from ymd.downloader import (
+    DEFAULT_MAX_CONCURRENCY,
+    DEFAULT_MAX_RETRIES,
+    DownloadConfig,
+    LyricsFormat,
+    TrackDownloader,
+)
+from ymd.file import CompatibilityLevel
+from ymd.log import logger
 
 DEFAULT_DELAY = 0
 
@@ -21,346 +34,385 @@ ALBUM_RE = re.compile(r"album/(\d+)$")
 ARTIST_RE = re.compile(r"artist/(\d+)$")
 PLAYLIST_RE = re.compile(r"playlists/(.+)$")
 
-FETCH_PAGE_SIZE = 10
-
-logger = logging.getLogger("yandex-music-downloader")
-
-
-def show_default(text: Optional[str] = None) -> str:
-    default = "по умолчанию: %(default)s"
-    if text is None:
-        return default
-    return f"{text} ({default})"
+DEFAULT_PATH_PATTERN = Path("#album-artist", "#album", "#number - #title")
+MINIMUM_COVER_RESOLUTION = 100
 
 
-def checked_int_arg(
-    min_value: int, max_value: Optional[int] = None
-) -> Callable[[str], int]:
-    def func(astr: str) -> int:
-        aint = int(astr)
-        if aint >= min_value and (max_value is None or aint <= max_value):
-            return aint
-        error_text = f"Значение должен быть >= {min_value}"
-        if max_value is not None:
-            error_text += f" и <= {max_value}"
-        raise ArgumentTypeError(error_text)
+class CoverResolutionType(ParamType[int, int | str]):
+    name = "разрешение обложки"
 
-    return func
+    @override
+    def convert(
+        self,
+        value: int | str,
+        param: Parameter | None,
+        ctx: Context | None,
+    ) -> int:
+        if value == "original":
+            return -1
+        try:
+            parsed_value = int(value)
+        except ValueError:
+            self.fail(f"Неизвестное значение: {value}", param=param, ctx=ctx)
+        if parsed_value < MINIMUM_COVER_RESOLUTION:
+            self.fail("Минимальный размер обложки 100 px")
+        return parsed_value
 
 
-def cover_resolution_arg(astr: str) -> int:
-    if astr == "original":
-        return -1
-    return checked_int_arg(100)(astr)
-
-
-def lyrics_format_arg(astr: str) -> core.LyricsFormat:
+def lyrics_format_arg(astr: str) -> LyricsFormat:
     try:
-        return core.LyricsFormat(astr)
-    except ValueError:
-        raise ArgumentTypeError(f"Допустимые значения: {','.join(core.LyricsFormat)}")
+        return LyricsFormat(astr)
+    except ValueError as err:
+        msg = f"Допустимые значения: {','.join(LyricsFormat)}"
+        raise click.BadParameter(msg) from err
 
 
 def get_artists(track: Track) -> str:
-    return ", ".join(map(lambda x: x['name'],track.artists))
+    return ", ".join(artist["name"] for artist in track.artists)
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="Загрузчик музыки с сервиса Яндекс.Музыка",
-        formatter_class=argparse.RawTextHelpFormatter,
-    )
+@click.command("ymd", context_settings={"show_default": True})
+@click.option(
+    "--quality",
+    type=click.Choice([quality.value for quality in TrackQuality]),
+    default=TrackQuality.lossless.value,
+    help="Качество трека",
+)
+@click.option(
+    "--skip-existing",
+    is_flag=True,
+    help="Пропускать уже загруженные треки",
+)
+@click.option(
+    "--lyrics-format",
+    type=Choice(fmt.value for fmt in LyricsFormat),
+    default=LyricsFormat.NONE.value,
+    help="Формат текста песни",
+)
+@click.option(
+    "--embed-cover",
+    is_flag=True,
+    help="Встраивать обложку в аудио файл",
+)
+@click.option(
+    "--cover-resolution",
+    default="original",
+    type=CoverResolutionType(),
+    help='Разрешение обложки (в пикселях). Передайте "original" для загрузки в оригинальном (наилучшем) разрешении',
+)
+@click.option(
+    "--stick-to-artist",
+    is_flag=True,
+    help="Загружать альбомы, созданные только данным исполнителем",
+)
+@click.option(
+    "--only-music",
+    is_flag=True,
+    help="Загружать только музыкальные альбомы (пропускать подкасты и аудиокниги)",
+)
+@click.option(
+    "--compatibility-level",
+    metavar="УРОВЕНЬ",
+    default=CompatibilityLevel.M4A.value,
+    type=Choice(level.value for level in CompatibilityLevel),
+    help="Уровень совместимости, см. README для подробного описания",
+)
+@click.option(
+    "--timeout",
+    metavar="ВРЕМЯ ОЖИДАНИЯ",
+    default=DEFAULT_TIMEOUT_SECONDS,
+    type=IntRange(min=1, max_open=True),
+    help="Время ожидания ответа от сервера, в секундах. Увеличьте если возникают сетевые ошибки",
+)
+@click.option(
+    "--retries",
+    metavar="КОЛИЧЕСТВО ПОПЫТОК",
+    default=DEFAULT_MAX_RETRIES,
+    type=IntRange(min=0, max_open=True),
+    help="Количество попыток при возникновении сетевых ошибок. 0 - бесконечное количество попыток",
+)
+@click.option(
+    "--max-concurrency",
+    metavar="ЧИСЛО",
+    default=DEFAULT_MAX_CONCURRENCY,
+    type=IntRange(min=1, max_open=True),
+    help="Количество параллельных скачиваний",
+)
+@click.option("--debug", is_flag=True, hidden=True)
+@click.option(
+    "--start-offset",
+    metavar="№ ТРЕКА",
+    default=0,
+    type=IntRange(min=0, max_open=True),
+    help="С какого трека начать скачивание (полезно для больших плейлистов)",
+)
+@click.option("--artist-id", metavar="ID ИСПОЛНИТЕЛЯ")
+@click.option("--album-id", metavar="ID АЛЬБОМА")
+@click.option("--track-id", metavar="ID ТРЕКА")
+@click.option("--playlist-id", metavar="ID ПЛЕЙЛИСТА")
+@click.option("--url", metavar="URL", help="URL исполнителя/альбома/трека/плейлиста")
+@click.option(
+    "--unsafe-path",
+    is_flag=True,
+    help="Не очищать путь от недопустимых символов",
+)
+@click.option(
+    "--dir",
+    default=".",
+    metavar="ПАПКА",
+    help="Папка для загрузки музыки",
+    type=click.Path(path_type=Path),
+)
+@click.option(
+    "--path-pattern",
+    default=DEFAULT_PATH_PATTERN,
+    metavar="ПАТТЕРН",
+    type=click.Path(path_type=Path),
+    help=(
+        "Поддерживает следующие заполнители:"
+        " #number, #track-artist, #album-artist, #title,"
+        " #album, #year, #artist-id, #album-id, #track-id, #number-padded,"
+        " #disc-number, #disc-number-padded"
+    ),
+)
+@click.option(
+    "--token",
+    required=True,
+    metavar="ТОКЕН",
+    help="Токен для авторизации. См. README для способов получения",
+)
+@click.pass_context
+def main(ctx: click.Context, **kwargs: Any) -> int:  # noqa: ANN401, ARG001
 
-    common_group = parser.add_argument_group("Общие параметры")
-    common_group.add_argument(
-        "--quality",
-        metavar="<Качество>",
-        default=0,
-        type=checked_int_arg(0, 2),
-        help="Качество трека:\n0 - Низкое (AAC 64kbps)\n1 - Оптимальное (AAC 192kbps)\n2 - Лучшее (FLAC)\n(по умолчанию: %(default)s)",
-    )
-    common_group.add_argument(
-        "--skip-existing", action="store_true", help="Пропускать уже загруженные треки"
-    )
-    common_group.add_argument(
-        "--lyrics-format",
-        type=lyrics_format_arg,
-        default=core.LyricsFormat.NONE,
-        help=show_default("Формат текста песни"),
-        choices=core.LyricsFormat,
-    )
-    common_group.add_argument(
-        "--add-lyrics", action="store_true", help=argparse.SUPPRESS
-    )
-    common_group.add_argument(
-        "--embed-cover", action="store_true", help="Встраивать обложку в аудиофайл"
-    )
-    common_group.add_argument(
-        "--cover-resolution",
-        default=core.DEFAULT_COVER_RESOLUTION,
-        metavar="<Разрешение обложки>",
-        type=cover_resolution_arg,
-        help=show_default(
-            'Разрешение обложки (в пикселях). Передайте "original" для загрузки в оригинальном (наилучшем) разрешении'
-        ),
-    )
-    common_group.add_argument(
-        "--delay",
-        default=DEFAULT_DELAY,
-        metavar="<Задержка>",
-        type=checked_int_arg(0),
-        help=show_default("Задержка между запросами, в секундах"),
-    )
-    common_group.add_argument(
-        "--stick-to-artist",
-        action="store_true",
-        help="Загружать альбомы, созданные только данным исполнителем",
-    )
-    common_group.add_argument(
-        "--only-music",
-        action="store_true",
-        help="Загружать только музыкальные альбомы (пропускать подкасты и аудиокниги)",
-    )
-    common_group.add_argument(
-        "--compatibility-level",
-        metavar="<Уровень совместимости>",
-        default=1,
-        type=checked_int_arg(
-            core.MIN_COMPATIBILITY_LEVEL, core.MAX_COMPATIBILITY_LEVEL
-        ),
-        help=show_default(
-            f"Уровень совместимости, от {core.MIN_COMPATIBILITY_LEVEL} до {core.MAX_COMPATIBILITY_LEVEL}. См. README для подробного описания"
-        ),
-    )
-
-    network_group = parser.add_argument_group("Сетевые параметры")
-    network_group.add_argument(
-        "--timeout",
-        metavar="<Время ожидания>",
-        default=20,
-        type=checked_int_arg(1),
-        help=show_default(
-            "Время ожидания ответа от сервера, в секундах. Увеличьте если возникают сетевые ошибки"
-        ),
-    )
-    network_group.add_argument(
-        "--tries",
-        metavar="<Количество попыток>",
-        default=20,
-        type=checked_int_arg(0),
-        help=show_default(
-            "Количество попыток при возникновении сетевых ошибок. 0 - бесконечное количество попыток"
-        ),
-    )
-    network_group.add_argument(
-        "--retry-delay",
-        metavar="<Задержка>",
-        default=5,
-        type=checked_int_arg(0),
-        help=show_default("Задержка между повторными запросами при сетевых ошибках"),
-    )
-    common_group.add_argument("--debug", action="store_true", help=argparse.SUPPRESS)
-
-    id_group_meta = parser.add_argument_group("ID")
-    id_group = id_group_meta.add_mutually_exclusive_group(required=True)
-    id_group.add_argument("--artist-id", metavar="<ID исполнителя>")
-    id_group.add_argument("--album-id", metavar="<ID альбома>")
-    id_group.add_argument("--track-id", metavar="<ID трека>")
-    id_group.add_argument(
-        "--playlist-id",
-        metavar="<владелец плейлиста>/<тип плейлиста>",
-    )
-    id_group.add_argument("-u", "--url", help="URL исполнителя/альбома/трека/плейлиста")
-
-    path_group = parser.add_argument_group("Указание пути")
-    path_group.add_argument(
-        "--unsafe-path",
-        action="store_true",
-        help="Не очищать путь от недопустимых символов",
-    )
-    path_group.add_argument(
-        "--dir",
-        default=".",
-        metavar="<Папка>",
-        help=show_default("Папка для загрузки музыки"),
-        type=Path,
-    )
-    path_group.add_argument(
-        "--path-pattern",
-        default=core.DEFAULT_PATH_PATTERN,
-        metavar="<Паттерн>",
-        type=Path,
-        help=show_default(
-            "Поддерживает следующие заполнители:"
-            " #number, #track-artist, #album-artist, #title,"
-            " #album, #year, #artist-id, #album-id, #track-id, #number-padded,"
-            " #disc-number, #disc-number-padded"
-        ),
-    )
-
-    auth_group = parser.add_argument_group("Авторизация")
-    auth_group.add_argument(
-        "--token",
-        required=True,
-        metavar="<Токен>",
-        help="Токен для авторизации. См. README для способов получения",
-    )
-
-    args = parser.parse_args()
-
-    logging.basicConfig(
-        format="%(asctime)s |%(levelname)s| %(name)s: %(message)s",
-        datefmt="%H:%M:%S",
-        level=logging.DEBUG if args.debug else logging.ERROR,
-    )
-
-    if args.add_lyrics:
-        print(
-            "Аргумент --add-lyrics устарел и будет удален в будущем. Используйте --lyrics-format"
+    id_params = ["artist_id", "album_id", "track_id", "playlist_id", "url"]
+    provided = [p for p in id_params if ctx.params[p] is not None]
+    if not provided:
+        msg = (
+            "Необходимо указать один из параметров: "
+            "--artist-id, --album-id, --track-id, --playlist-id, --url"
         )
-        args.lyrics_format = core.LyricsFormat.TEXT
+        raise UsageError(msg)
 
-    if args.url is not None:
-        parsed_url = urlparse(args.url)
-        path = parsed_url.path
-        if match := ARTIST_RE.search(path):
-            args.artist_id = match.group(1)
-        elif match := ALBUM_RE.search(path):
-            args.album_id = match.group(1)
-        elif match := TRACK_RE.search(path):
-            args.track_id = match.group(1)
-        elif match := PLAYLIST_RE.search(path):
-            args.playlist_id = match.group(1)
-        else:
-            print("Параметер url указан в неверном формате")
-            return 1
+    if len(provided) > 1:
+        params = ", ".join("--" + p.replace("_", "-") for p in provided)
+        msg = f"Параметры {params} взаимоисключающие, укажите только один"
+        raise UsageError(msg)
 
-    client = core.init_client(
-        token=args.token,
-        timeout=args.timeout,
-        max_try_count=args.tries,
-        retry_delay=args.retry_delay,
-    )
-    result_tracks: Iterable[Track]
+    if not validate_url_and_set_element_id(ctx.params):
+        msg = "Параметр url указан в неверном формате"
+        raise UsageError(msg)
 
-    def album_tracks_gen(album_ids: Iterable[Union[int, str]]) -> Generator[Track]:
-        for album_id in album_ids:
-            if full_album := client.albums_with_tracks(album_id):
-                if volumes := full_album.volumes:
-                    for volume in volumes:
-                        for track in volume:
-                            if track.albums:
-                                track.albums[0].volumes = volumes
-                            yield track
+    return asyncio.run(_main(ctx))
 
-    total_track_count = None
-    if args.artist_id is not None:
 
-        def filter_album(album: Album) -> bool:
-            title = album.title
-            if album.id is None or not album.available:
-                print(f'Альбом "{title}" не доступен для скачивания')
-            elif args.only_music and album.meta_type != "music":
-                print(f'Альбом "{title}" пропущен т.к. не является музыкальным')
-            elif args.stick_to_artist and album.artists[0].id != int(args.artist_id):
-                print(f'Альбом "{title}" пропущен из-за флага --stick-to-artist')
-            else:
-                return True
-            return False
+async def _main(ctx: click.Context) -> int:
+    params = ctx.params
 
-        def albums_id_gen() -> Generator[int]:
-            has_next = True
-            page = 0
-            while has_next:
-                if albums_info := client.artists_direct_albums(args.artist_id, page):
-                    for album in albums_info.albums:
-                        if filter_album(album):
-                            assert album.id
-                            yield album.id
-                        else:
-                            nonlocal total_track_count
-                            if (
-                                track_count := album.track_count
-                            ) and total_track_count is not None:
-                                total_track_count -= track_count
-                else:
-                    break
-                if pager := albums_info.pager:
-                    page = pager.page + 1
-                    has_next = pager.per_page * page < pager.total
-                else:
-                    break
+    client = await ClientAsync(
+        token=params["token"],
+        request=Request(timeout=params["timeout"]),
+    ).init()
 
-        result_tracks = album_tracks_gen(albums_id_gen())
-        artist = client.artists(args.artist_id)[0]
-        if counts := artist.counts:
-            total_track_count = counts.tracks
+    if params["artist_id"] is not None:
+        result_tracks = await get_tracks_of_artist(
+            artist_id=params["artist_id"],
+            client=client,
+            only_music=params["only_music"],
+            stick_to_artist=params["stick_to_artist"],
+        )
 
-    elif args.album_id is not None:
-        result_tracks = album_tracks_gen((args.album_id,))
-        if album := client.albums_with_tracks(args.album_id):
-            total_track_count = album.track_count
-    elif args.track_id is not None:
-        track = client.tracks(args.track_id)
-        result_tracks = track
-        total_track_count = 1
-    elif args.playlist_id is not None:
-        playlist = client.playlist(args.playlist_id)
-        assert playlist is not None
-        total_track_count = playlist.track_count
+    elif params["album_id"] is not None:
+        result_tracks = api.album_tracks_gen(params["album_id"], client)
 
-        def playlist_tracks_gen() -> Generator[Track]:
-            tracks = playlist.fetch_tracks()
-            for i in range(0, len(tracks), FETCH_PAGE_SIZE):
-                yield from client.tracks(
-                    [track.id for track in tracks[i : i + FETCH_PAGE_SIZE]]
-                )
+    elif params["track_id"] is not None:
 
-        result_tracks = playlist_tracks_gen()
+        async def single_track() -> AsyncIterable[Track]:
+            tracks = await client.tracks(params["track_id"])
+            yield tracks.pop()
+
+        result_tracks = single_track()
+
+    elif params["playlist_id"] is not None:
+        playlist = await client.playlist(params["playlist_id"])
+        if playlist is None:
+            msg = f"Playlist {params['playlist_id']} not found"
+            raise RuntimeError(msg)
+
+        result_tracks = api.playlist_tracks_gen(
+            playlist, client, params["start_offset"]
+        )
+
     else:
-        raise ValueError("Invalid ID argument")
+        msg = "Invalid ID argument"
+        raise ValueError(msg)
 
-    track_counter = 0
-    progress_status = ""
-    covers_cache = {}
-    for track in result_tracks:
-        if total_track_count:
-            track_counter += 1
-            progress_status = f"[{track_counter}/{total_track_count}] "
+    download_config = DownloadConfig(
+        quality=TrackQuality(params["quality"]),
+        lyrics_format=LyricsFormat(params["lyrics_format"]),
+        embed_cover=params["embed_cover"],
+        cover_resolution=params["cover_resolution"],
+        compatibility_level=params["compatibility_level"],
+        download_dir=params["dir"],
+        path_pattern=params["path_pattern"],
+        unsafe_path=params["unsafe_path"],
+        skip_existing=params["skip_existing"],
+        start_offset=params["start_offset"],
+        max_retries=params["retries"],
+        max_concurrency=params["max_concurrency"],
+    )
 
-        if not track.available:
-            print(f"{progress_status}Трек {get_artists(track)} - {track.title} не доступен для скачивания")
-            continue
+    downloader = TrackDownloader(download_config)
 
-        save_path = args.dir / core.prepare_base_path(
-            args.path_pattern,
-            track,
-            args.unsafe_path,
-        )
-        if args.skip_existing:
-            if any(
-                Path(str(save_path) + s).is_file() for s in core.AUDIO_FILE_SUFFIXES
-            ):
-                continue
+    await downloader.download_tracks(tracks=result_tracks)
 
-        save_dir = save_path.parent
-        if not save_dir.is_dir():
-            save_dir.mkdir(parents=True)
+    return 0
 
-        downloadable = core.to_downloadable_track(track, args.quality, save_path)
-        bitrate = downloadable.download_info.bitrate
-        format_info = "[" + downloadable.download_info.file_format.codec.name
-        if bitrate > 0:
-            format_info += f" {bitrate}kbps"
-        format_info += "]"
-        print(f"{progress_status}{format_info} Загружается {downloadable.path}")
-        core.download_track(
-            track_info=downloadable,
-            lyrics_format=args.lyrics_format,
-            embed_cover=args.embed_cover,
-            cover_resolution=args.cover_resolution,
-            covers_cache=covers_cache,
-            compatibility_level=args.compatibility_level,
-        )
-        if args.delay > 0:
-            time.sleep(args.delay)
+
+async def get_tracks_of_artist(
+    artist_id: str,
+    client: ClientAsync,
+    *,
+    only_music: bool,
+    stick_to_artist: bool,
+) -> AsyncGenerator[Track]:
+
+    album_filter = create_artist_album_filter(
+        artist_id=artist_id, only_music=only_music, stick_to_artist=stick_to_artist
+    )
+
+    async def albums_id_gen() -> AsyncGenerator[int]:
+        has_next = True
+        page = 0
+
+        while has_next:
+            albums_info = await client.artists_direct_albums(artist_id, page)
+
+            if albums_info is None:
+                msg = f"У артиста {artist_id} не найдены альбомы"
+                warnings.warn(msg, stacklevel=2)
+                break
+
+            for album in filter(album_filter, albums_info.albums):
+                if album.id is None:
+                    msg = f"У альбома {album} нет id"
+                    warnings.warn(msg, stacklevel=2, category=RuntimeWarning)
+                    continue
+
+                yield album.id
+
+            pager = albums_info.pager
+
+            if pager is None:
+                break
+
+            page = pager.page + 1
+            has_next = pager.per_page * page < pager.total
+
+    return api.albums_tracks_gen(albums_id_gen(), client)
+
+
+def create_artist_album_filter(
+    artist_id: str, *, only_music: bool, stick_to_artist: bool
+) -> Callable[[Album], bool]:
+    def album_filter(album: Album) -> bool:
+        title = album.title
+        if album.id is None or not album.available:
+            logger.warning("Альбом не доступен для скачивания", album=title)
+        elif only_music and album.meta_type != "music":
+            logger.debug("Альбом пропущен т.к. не является музыкальным", album=title)
+        elif stick_to_artist and album.artists[0].id != int(artist_id):
+            logger.debug("Альбом пропущен из-за флага --stick-to-artist", album=title)
+        else:
+            return True
+        return False
+
+    return album_filter
+
+
+def validate_url_and_set_element_id(args: dict) -> bool:
+    """Разбирает `args.url` и проставляет соответствующий `*_id` в `args`.
+
+    По пути URL определяет тип ресурса (артист / альбом / трек / плейлист)
+    и записывает id в `args.artist_id`, `args.album_id`, `args.track_id`
+    или `args.playlist_id`. Регулярки проверяются по порядку.
+
+    Args:
+        args: Namespace с полем `url` (может быть `None`).
+
+    Returns:
+        `True`, если `url is None` или URL успешно разобран;
+        `False`, если URL задан, но не соответствует ни одному формату.
+    """
+    if args["url"] is None:
+        return True
+
+    parsed_url = urlparse(args["url"])
+    path = parsed_url.path
+    if match := ARTIST_RE.search(path):
+        args["artist_id"] = match.group(1)
+    elif match := ALBUM_RE.search(path):
+        args["album_id"] = match.group(1)
+    elif match := TRACK_RE.search(path):
+        args["track_id"] = match.group(1)
+    elif match := PLAYLIST_RE.search(path):
+        args["playlist_id"] = match.group(1)
+    else:
+        return False
+
+    return True
+
+
+click.rich_click.OPTION_GROUPS = {
+    "ymd": [
+        {
+            "name": "Аутентификация",
+            "options": ["--token"],
+        },
+        {
+            "name": "Выбор контента",
+            "options": [
+                "--track-id",
+                "--artist-id",
+                "--album-id",
+                "--playlist-id",
+                "--url",
+            ],
+        },
+        {
+            "name": "Параметры загрузки",
+            "options": [
+                "--quality",
+                "--cover-resolution",
+                "--embed-cover",
+                "--lyrics-format",
+                "--stick-to-artist",
+                "--only-music",
+                "--skip-existing",
+                "--start-offset",
+            ],
+        },
+        {
+            "name": "Параметры сохранения",
+            "options": [
+                "--compatibility-level",
+                "--path-pattern",
+                "--dir",
+                "--unsafe-path",
+            ],
+        },
+        {
+            "name": "Параметры сети",
+            "options": [
+                "--timeout",
+                "--retries",
+                "--max-concurrency",
+            ],
+        },
+        {
+            "name": "Подсказки",
+            "options": [
+                "--help",
+            ],
+        },
+    ]
+}
