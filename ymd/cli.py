@@ -212,7 +212,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=show_default(
             "Поддерживает следующие заполнители:"
             " #number, #track-artist, #album-artist, #title,"
-            " #album, #year, #artist-id, #album-id, #track-id, #number-padded"
+            " #album, #year, #artist-id, #album-id, #track-id, #number-padded,"
+            " #disc-number, #disc-number-padded"
         ),
     )
 

@@ -1,4 +1,3 @@
-import itertools
 import logging
 import re
 import threading
@@ -48,6 +47,21 @@ class DownloadProgress:
 
 def get_artists(track: Track) -> str:
     return ", ".join(a["name"] for a in track.artists)
+
+
+def iter_album_volumes_tracks(
+    volumes: list[list[Track]],
+) -> Generator[Track, None, None]:
+    """Yield tracks of all album volumes.
+
+    Assigns volumes to the track's album so that multi-disc placeholders
+    (#disc-number etc.) can be resolved in core.prepare_base_path.
+    """
+    for volume in volumes:
+        for track in volume:
+            if track.albums:
+                track.albums[0].volumes = volumes
+            yield track
 
 
 def parse_url(url: str) -> tuple[str, str]:
@@ -190,7 +204,7 @@ class Downloader:
                 for album_id in album_ids:
                     if full_album := client.albums_with_tracks(album_id):
                         if volumes := full_album.volumes:
-                            yield from itertools.chain.from_iterable(volumes)
+                            yield from iter_album_volumes_tracks(volumes)
 
             result_tracks = album_tracks_gen(albums_id_gen())
             artist = client.artists(entity_id)[0]
@@ -202,7 +216,7 @@ class Downloader:
             def album_tracks_gen_single() -> Generator[Track, None, None]:
                 if full_album := client.albums_with_tracks(entity_id):
                     if volumes := full_album.volumes:
-                        yield from itertools.chain.from_iterable(volumes)
+                        yield from iter_album_volumes_tracks(volumes)
 
             result_tracks = album_tracks_gen_single()
             if album := client.albums_with_tracks(entity_id):
